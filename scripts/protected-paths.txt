@@ -1,0 +1,31 @@
+# Canonical protected paths for Gungnir.
+# Edits to any file or directory listed here require human review and
+# the "factory-change-approved" label (plus CODEOWNERS approval on GitHub).
+# Directory entries end with "/"; exact file entries do not.
+factory.yaml
+warp-factory-component-exports.yaml
+imports/
+workers/
+stages/
+automations/
+skills/
+scorers/
+runners/
+webhooks/
+benchmarks/
+hooks/
+forges/
+runtimes/
+schemas/
+settings/
+scripts/
+.factory/
+.github/
+.gitlab/
+.gitlab-ci.yml
+.cursor/
+CODEOWNERS
+CLAUDE.md
+AGENTS.md
+.gitattributes
+.gitmodules
