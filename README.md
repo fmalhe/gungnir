@@ -2,6 +2,8 @@
 
 A pragmatic software factory: one persistent implementer, four independent fresh-context reviewers, a separate risk check, and auto-merge only for small, low-risk changes. Prompts live in one place (`workers/`, `stages/`, `skills/`). The same factory plugs into **GitHub** or **GitLab**.
 
+Design summary: [docs/spec-v0.1.md](docs/spec-v0.1.md).
+
 Gungnir is an [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec) **v0.2.0** Factory that encodes Bruno Bossola's [RossumWorks](https://github.com/MeterianHQ/rossumworks) workflow. The recommended local runtime is [T3 Code](https://github.com/pingdotgg/t3code) workflows. Rules that must not depend on an LLM are enforced by forge branch protection and CI.
 
 ## Architecture
@@ -38,6 +40,7 @@ The forge layer (`forges/`) talks to GitHub with `gh` and to GitLab with `glab` 
 ## Layout
 
 ```text
+docs/spec-v0.1.md                         Short v0.1 design summary
 factory.yaml                              OFS v0.2.0 manifest and blueprint
 stages/                                   Stage prompts referenced by the blueprint
 workers/*/worker.md                       Foreman, implementer, four reviewers, risk assessor
