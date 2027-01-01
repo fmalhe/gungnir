@@ -107,9 +107,9 @@ Load this Factory into a runtime that supports OFS v0.2.0, such as Warp Factorie
 ## GitHub
 
 - CI checks: `.github/workflows/factory-ci.yml` runs `checks` on pull requests and `main` (Node 22+).
-- Tamper-resistant approval gate: `.github/workflows/factory-change-approval.yml` runs on `pull_request_target` **from `main`** without checking out PR code, verifies changed/renamed files via the GitHub API against `scripts/protected-paths.txt`, and verifies that `factory-change-approved` was applied by a human `User` with `admin`/`maintain` permission (excluding optional `vars.FACTORY_BOT_LOGINS`). Because `pull_request_target` runs from the default branch, this gate activates automatically as soon as it is merged to `main`.
+- Tamper-resistant approval gate: `.github/workflows/factory-change-approval.yml` runs on `pull_request_target` **from `main`** without checking out PR code, verifies changed/renamed files via the GitHub API against `scripts/protected-paths.txt`, and verifies that `factory-change-approved` was applied by a human `User` with `admin`/`maintain` permission (excluding optional `vars.FACTORY_BOT_LOGINS`). On **public** repositories, GitHub blocks `pull_request_target` by default unless allowed by a repository Actions event policy (`Settings -> Actions -> Policies`); `scripts/github/setup-branch-protection.sh` configures paired event policies allowing `pull_request_target` only for `.github/workflows/factory-change-approval.yml` while keeping it blocked on all other workflows.
 - Code Owners: `.github/CODEOWNERS` mirrors `scripts/protected-paths.txt`. Update `@fmalhe` to your own maintainers before adopting.
-- Branch protection:
+- Branch protection & Actions event policies:
   - Strict default (every PR needs 1 human forge approval + CODEOWNERS):  
     `scripts/github/setup-branch-protection.sh --mode strict fmalhe/gungnir`
   - Opt-in low-risk auto-merge (non-protected PRs can merge on green CI; protected paths still require CODEOWNERS approval + `factory-change-approval`):  
