@@ -74,10 +74,11 @@ This is the recommended local runtime. Workflows are a Labs feature in T3 Code.
 
 1. Copy this Factory into the repository the factory should work on, or keep it here and point `repoPath` at the target repo.
 2. Edit `skills/repo-build/SKILL.md` with that repository's build and test commands (or set `GUNGNIR_BUILD_CMD`).
-3. Enable T3 workflows, then point the server at the runtime folder:
+3. Enable T3 workflows (`Settings -> Labs -> Workflows`, or `"workflowsEnabled": true` in `~/.t3/userdata/settings.json`), register the target repository as a T3 project with a default model configured (or pass per-role model overrides), and point the server at the runtime folder:
 
 ```sh
 export T3CODE_WORKFLOWS=/path/to/gungnir/runtimes/t3
+t3 project add /path/to/repo
 ```
 
 4. Authenticate the forge CLI (`gh auth login` or `glab auth login`).
@@ -89,9 +90,9 @@ t3 workflow start gungnir-factory \
   --key 'issue/12/'
 ```
 
-Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`. Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER` and `GUNGNIR_PROVIDER_REVIEWER_SECURITY`.
+Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`. Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER` and `GUNGNIR_PROVIDER_REVIEWER_SECURITY` (using T3 provider instance IDs such as `claudeAgent` or `codex`; `GUNGNIR_PROVIDER` defaults to `claudeAgent`).
 
-The workflow creates an isolated git worktree per issue, reuses one implementer thread across fixes (hard caps: **3 build failures**, **10 review passes**), runs a secret-stripped deterministic build from the trusted base `SKILL.md`, runs four fresh reviewers and a risk assessor against detached-HEAD worktrees with mutation checks, posts a verification summary to the PR/MR, and re-verifies head SHA, issue edits, CI status, and approval labels right before a SHA-pinned merge. If strict branch protection still requires a forge-side human approval, T3 returns `{ outcome: "awaiting-forge-approval" }` cleanly.
+The workflow creates an isolated git worktree per issue (attached to the registered T3 project via `existing_worktree` and tracked in `T3.store` for restart-safe cleanup), reuses one implementer thread across fixes (hard caps: **3 build failures**, **10 review passes**), runs a secret-stripped deterministic build from the trusted base `SKILL.md`, runs four fresh reviewers and a risk assessor against detached-HEAD worktrees with mutation checks, posts a verification summary to the PR/MR, and re-verifies head SHA, issue edits, CI status, and approval labels right before a SHA-pinned merge. If strict branch protection still requires a forge-side human approval, T3 returns `{ outcome: "awaiting-forge-approval" }` cleanly.
 
 ## Quickstart: Open Factory Spec (v0.2.0)
 
@@ -106,9 +107,9 @@ Load this Factory into a runtime that supports OFS v0.2.0, such as Warp Factorie
 ## GitHub
 
 - CI checks: `.github/workflows/factory-ci.yml` runs `checks` on pull requests and `main` (Node 22+).
-- Tamper-resistant approval gate: `.github/workflows/factory-change-approval.yml` runs on `pull_request_target` **from `main`** without checking out PR code, verifies changed/renamed files via the GitHub API against `scripts/protected-paths.txt`, and verifies that `factory-change-approved` was applied by a human `User` with `admin`/`maintain` permission (excluding optional `vars.FACTORY_BOT_LOGINS`). Because `pull_request_target` runs from the default branch, this gate activates automatically as soon as it is merged to `main`.
+- Tamper-resistant approval gate: `.github/workflows/factory-change-approval.yml` runs on `pull_request_target` **from `main`** without checking out PR code, verifies changed/renamed files via the GitHub API against `scripts/protected-paths.txt`, and verifies that `factory-change-approved` was applied by a human `User` with `admin`/`maintain` permission (excluding optional `vars.FACTORY_BOT_LOGINS`). On **public** repositories, GitHub blocks `pull_request_target` by default unless allowed by a repository Actions event policy (`Settings -> Actions -> Policies`); `scripts/github/setup-branch-protection.sh` configures paired event policies allowing `pull_request_target` only for `.github/workflows/factory-change-approval.yml` while keeping it blocked on all other workflows.
 - Code Owners: `.github/CODEOWNERS` mirrors `scripts/protected-paths.txt`. Update `@fmalhe` to your own maintainers before adopting.
-- Branch protection:
+- Branch protection & Actions event policies:
   - Strict default (every PR needs 1 human forge approval + CODEOWNERS):  
     `scripts/github/setup-branch-protection.sh --mode strict fmalhe/gungnir`
   - Opt-in low-risk auto-merge (non-protected PRs can merge on green CI; protected paths still require CODEOWNERS approval + `factory-change-approval`):  

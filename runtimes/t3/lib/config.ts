@@ -69,7 +69,7 @@ export function resolveConfig(
     baseBranch: payload.baseBranch || env.GUNGNIR_BASE_BRANCH || "main",
     autoMergeLowRisk:
       payload.autoMergeLowRisk ?? (env.GUNGNIR_AUTO_MERGE_LOW_RISK === "true"),
-    defaultProvider: env.GUNGNIR_PROVIDER || "default",
+    defaultProvider: env.GUNGNIR_PROVIDER || "claudeAgent",
     defaultModel: env.GUNGNIR_MODEL || "claude-sonnet-4-6",
     models,
   };

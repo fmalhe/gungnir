@@ -9,7 +9,6 @@
  * Start:
  *   t3 workflow start gungnir-factory --input '{"issue":12,"repoPath":"/path/to/repo"}' --key issue/12/
  */
-import { resolve } from "node:path";
 import { resolveConfig, agentModel, type FactoryConfig, type FactoryPayload } from "./lib/config.ts";
 import { composeBrief, loadFactoryPrompts, type FactoryPrompts } from "./lib/prompts.ts";
 import {
@@ -28,7 +27,7 @@ import {
 import { runRepoBuild, touchesProtectedPaths } from "./lib/build.ts";
 import { getForge } from "../../forges/index.ts";
 
-const { workflow, step, agent, ask, stop, title } = T3;
+const { workflow, step, agent, ask, stop, title, store } = T3;
 
 const RoleModelSchema = Schema.Struct({
   instanceId: Schema.optional(Schema.String),
@@ -145,12 +144,21 @@ const REVIEWERS = [
 const MAX_BUILD_FAILURES = 3;
 const MAX_REVIEW = 10;
 
-// Tracks worktrees actually created/owned by this workflow run so early exits
-// (e.g. missing factory label) never delete another run's worktree.
-const ownedWorktrees = new Set<string>();
+interface AgentThread {
+  threadId: string;
+  environment?: string;
+}
 
-function worktreeKey(repoPath: string, issue: number): string {
-  return `${resolve(repoPath)}::${issue}`;
+const OwnedWorktreeSchema = Schema.Struct({
+  repoPath: Schema.String,
+  issue: Schema.Number,
+});
+
+// Persists worktree ownership in T3's durable store keyed by run id so onEnd
+// still cleans up after server restarts, and early exits (e.g. missing factory
+// label) never delete another run's worktree.
+function ownedWorktreeEntry(runId: string) {
+  return store.entry(`gungnir/worktree/${runId}`, OwnedWorktreeSchema);
 }
 
 function modelOption(config: FactoryConfig, role: string) {
@@ -195,15 +203,17 @@ workflow(
     payload: Payload,
     concurrency: 2,
     asks: { merge: "Merge this change?" },
-    onEnd: (payload: FactoryPayload) =>
-      Effect.sync(() => {
-        const repoPath = resolve(payload.repoPath || process.env.GUNGNIR_REPO_PATH || process.cwd());
-        if (ownedWorktrees.delete(worktreeKey(repoPath, payload.issue))) {
-          removeWorktree(repoPath, payload.issue);
+    onEnd: (_payload: FactoryPayload, end: { id: string }) =>
+      Effect.gen(function* () {
+        const entry = ownedWorktreeEntry(end.id);
+        const owned = yield* entry.get;
+        if (Option.isSome(owned)) {
+          removeWorktree(owned.value.repoPath, owned.value.issue);
+          yield* entry.delete;
         }
       }),
   },
-  Effect.fn(function* (payload: FactoryPayload) {
+  Effect.fn(function* (payload: FactoryPayload, run: { id: string }) {
     if (!Number.isInteger(payload.issue) || payload.issue <= 0) {
       return yield* stop(`issue must be a positive integer, got: ${payload.issue}`);
     }
@@ -259,9 +269,12 @@ workflow(
     const worktree = yield* step(
       "worktree",
       { returns: WorktreeSchema },
-      Effect.sync(() => {
+      Effect.gen(function* () {
         const wt = ensureWorktree(config.repoPath, payload.issue, config.baseBranch);
-        ownedWorktrees.add(worktreeKey(config.repoPath, payload.issue));
+        yield* ownedWorktreeEntry(run.id).set({
+          repoPath: config.repoPath,
+          issue: payload.issue,
+        });
         return wt;
       }),
     );
@@ -269,7 +282,7 @@ workflow(
     let attempt = 0;
     let buildFailCount = 0;
     let reviewPass = 0;
-    let implementerThread: string | undefined;
+    let implementerThread: AgentThread | undefined;
     let lastBuild = { command: "", status: 1, output: "", passed: false };
     let lastBuildError = "";
     let lastReviewFindings = "";
@@ -313,7 +326,12 @@ workflow(
             timeout: "2 hours",
           })
         : yield* agent(implementName, {
-            project: worktree.path,
+            project: config.repoPath,
+            workspace: {
+              type: "existing_worktree",
+              worktreePath: worktree.path,
+              branch: worktree.branch,
+            },
             brief,
             returns: ImplementSchema,
             timeout: "2 hours",
@@ -435,7 +453,11 @@ workflow(
         );
 
         const review = yield* agent(`review-${role}-${reviewPass}`, {
-          project: reviewWorktree,
+          project: config.repoPath,
+          workspace: {
+            type: "existing_worktree",
+            worktreePath: reviewWorktree,
+          },
           brief: composeBrief({
             worker: prompts.reviewers[role],
             stage: prompts.reviewStage,
@@ -568,7 +590,11 @@ workflow(
     );
 
     const risk = yield* agent("risk-assessor", {
-      project: riskWorktree,
+      project: config.repoPath,
+      workspace: {
+        type: "existing_worktree",
+        worktreePath: riskWorktree,
+      },
       brief: composeBrief({
         worker: prompts.riskAssessor,
         stage: prompts.riskStage,
@@ -638,9 +664,9 @@ workflow(
           "",
           `**Risk:** \`${risk.value.risk}\` (small=${risk.value.small}, human_required=${risk.value.human_required})`,
           `**Checks:** CI=${ci.state}, protected_paths=${protectedHit}, too_big=${tooBig}, binary=${facts.hasBinary}, issue_edited=${facts.issueEdited}`,
-          risk.value.reasons.length ? `**Reasons:** ${risk.value.reasons.join("; ")}` : "",
+          risk.value.reasons.length ? `**Reasons:** ${risk.value.reasons.join("; ")}` : undefined,
         ]
-          .filter(Boolean)
+          .filter((line): line is string => line !== undefined)
           .join("\n");
         getForge(config.forge, config.repoPath).postComment(
           config.repo,

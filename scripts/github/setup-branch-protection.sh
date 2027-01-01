@@ -82,6 +82,79 @@ case "$mode" in
     ;;
 esac
 
+upsert_actions_policy() {
+  local name="$1"
+  local payload="$2"
+  local existing_id
+  existing_id="$(
+    gh api -H "X-GitHub-Api-Version: 2026-03-10" "repos/${repo}/actions/policies" \
+      --jq ".policies[] | select(.name == \"${name}\") | .id" | head -n 1 || true
+  )"
+  if [ -n "$existing_id" ]; then
+    printf '%s\n' "$payload" | gh api --method PUT \
+      -H "X-GitHub-Api-Version: 2026-03-10" \
+      "repos/${repo}/actions/policies/${existing_id}" \
+      --input - >/dev/null
+  else
+    printf '%s\n' "$payload" | gh api --method POST \
+      -H "X-GitHub-Api-Version: 2026-03-10" \
+      "repos/${repo}/actions/policies" \
+      --input - >/dev/null
+  fi
+}
+
+# GitHub blocks pull_request_target by default on public repositories unless an
+# Actions event policy explicitly allows it. Configure two paired policies so
+# only factory-change-approval.yml can use pull_request_target while all other
+# workflows stay restricted to standard events.
+upsert_actions_policy "Allow pull_request_target for factory-change-approval" '{
+  "name": "Allow pull_request_target for factory-change-approval",
+  "enforcement": "active",
+  "conditions": {
+    "workflow_path": {
+      "include": [".github/workflows/factory-change-approval.yml"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": ["pull_request_target"]
+      }
+    }
+  ]
+}'
+
+upsert_actions_policy "Block pull_request_target on other workflows" '{
+  "name": "Block pull_request_target on other workflows",
+  "enforcement": "active",
+  "conditions": {
+    "workflow_path": {
+      "include": ["~ALL"],
+      "exclude": [".github/workflows/factory-change-approval.yml"]
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": [
+          "pull_request",
+          "push",
+          "release",
+          "repository_dispatch",
+          "schedule",
+          "workflow_dispatch",
+          "workflow_run",
+          "issues",
+          "merge_group"
+        ]
+      }
+    }
+  ]
+}'
+
 gh api --method PUT "repos/${repo}/branches/${branch}/protection" \
   --input - <<JSON
 {
@@ -102,5 +175,5 @@ gh api --method PUT "repos/${repo}/branches/${branch}/protection" \
 }
 JSON
 
-echo "Branch protection enabled on ${repo}@${branch} (mode=${mode}, required_approving_review_count=${approving_reviews})."
+echo "Actions event policies and branch protection enabled on ${repo}@${branch} (mode=${mode}, required_approving_review_count=${approving_reviews})."
 echo "Next: ensure .github/CODEOWNERS lists your human maintainers and FACTORY_PR_TOKEN cannot merge or bypass rules."

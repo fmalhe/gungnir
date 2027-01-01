@@ -75,11 +75,13 @@ globalThis.Schema = {
 };
 globalThis.Effect = {
   fn: (fn) => fn,
+  gen: (fn) => fn,
   sync: (fn) => fn,
   all: (xs) => xs,
 };
 globalThis.Option = {
   isNone: (v) => v == null,
+  isSome: (v) => v != null,
 };
 globalThis.T3 = {
   workflow: (name) => {
@@ -91,6 +93,9 @@ globalThis.T3 = {
   stop: () => {},
   title: () => {},
   within: () => {},
+  store: {
+    entry: () => ({ get: () => null, set: () => {}, delete: () => {} }),
+  },
 };
 
 try {
