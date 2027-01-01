@@ -1,28 +1,39 @@
 /**
- * Gungnir factory workflow for T3 Code.
+ * Gungnir factory workflow for T3 Code (v0.1: delivery-through-merge pipeline).
  *
  * Copy or point T3CODE_WORKFLOWS at this directory. Helper modules live in ./lib
  * (T3 ignores subfolders when scanning workflows). Prompts are read from
- * workers/<name>/worker.md and skills/repo-build/SKILL.md — one source of truth.
+ * workers/<name>/worker.md, stages/<name>.md, and skills/repo-build/SKILL.md —
+ * one source of truth.
  *
  * Start:
  *   t3 workflow start gungnir-factory --input '{"issue":12,"repoPath":"/path/to/repo"}' --key issue/12/
  */
+import { resolve } from "node:path";
 import { resolveConfig, agentModel, type FactoryConfig, type FactoryPayload } from "./lib/config.ts";
 import { composeBrief, loadFactoryPrompts, type FactoryPrompts } from "./lib/prompts.ts";
 import {
   changedFiles,
+  createDetachedReviewWorktree,
+  currentBranch,
   diffAgainst,
   diffStats,
   ensureWorktree,
   headSha,
+  isWorkingTreeClean,
   pushBranch,
   removeWorktree,
+  removeWorktreeAtPath,
 } from "./lib/git.ts";
 import { runRepoBuild, touchesProtectedPaths } from "./lib/build.ts";
 import { getForge } from "../../forges/index.ts";
 
-const { workflow, step, agent, ask, stop, title, within } = T3;
+const { workflow, step, agent, ask, stop, title } = T3;
+
+const RoleModelSchema = Schema.Struct({
+  instanceId: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+});
 
 const Payload = Schema.Struct({
   issue: Schema.Number,
@@ -32,6 +43,7 @@ const Payload = Schema.Struct({
   repo: Schema.optional(Schema.String),
   baseBranch: Schema.optional(Schema.String),
   autoMergeLowRisk: Schema.optional(Schema.Boolean),
+  models: Schema.optional(Schema.Record(Schema.String, RoleModelSchema)),
 });
 
 const ConfigSchema = Schema.Struct({
@@ -41,6 +53,8 @@ const ConfigSchema = Schema.Struct({
   forge: Schema.Literals(["github", "gitlab"]),
   baseBranch: Schema.String,
   autoMergeLowRisk: Schema.Boolean,
+  defaultProvider: Schema.String,
+  defaultModel: Schema.String,
   modelsJson: Schema.String,
 });
 
@@ -128,8 +142,16 @@ const REVIEWERS = [
   "reviewer-quality",
 ] as const;
 
-const MAX_IMPLEMENT = 3;
+const MAX_BUILD_FAILURES = 3;
 const MAX_REVIEW = 10;
+
+// Tracks worktrees actually created/owned by this workflow run so early exits
+// (e.g. missing factory label) never delete another run's worktree.
+const ownedWorktrees = new Set<string>();
+
+function worktreeKey(repoPath: string, issue: number): string {
+  return `${resolve(repoPath)}::${issue}`;
+}
 
 function modelOption(config: FactoryConfig, role: string) {
   const model = agentModel(config, role);
@@ -139,6 +161,7 @@ function modelOption(config: FactoryConfig, role: string) {
 function reviewFacts(input: {
   issueTitle: string;
   issueBody: string;
+  baseRef: string;
   diff: string;
   commit: string;
   buildOutput: string;
@@ -147,6 +170,7 @@ function reviewFacts(input: {
   return [
     `Issue: ${input.issueTitle}`,
     input.issueBody,
+    `Base ref: ${input.baseRef}`,
     `Head commit: ${input.commit}`,
     "Diff against the base branch:",
     input.diff || "(empty diff)",
@@ -159,6 +183,11 @@ function reviewFacts(input: {
   ].join("\n\n");
 }
 
+function isBranchProtectionApprovalError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /review|approv|protected branch|branch protection|code owner/i.test(message);
+}
+
 workflow(
   "gungnir-factory",
   {
@@ -168,11 +197,17 @@ workflow(
     asks: { merge: "Merge this change?" },
     onEnd: (payload: FactoryPayload) =>
       Effect.sync(() => {
-        const repoPath = payload.repoPath || process.env.GUNGNIR_REPO_PATH || process.cwd();
-        removeWorktree(repoPath, payload.issue);
+        const repoPath = resolve(payload.repoPath || process.env.GUNGNIR_REPO_PATH || process.cwd());
+        if (ownedWorktrees.delete(worktreeKey(repoPath, payload.issue))) {
+          removeWorktree(repoPath, payload.issue);
+        }
       }),
   },
   Effect.fn(function* (payload: FactoryPayload) {
+    if (!Number.isInteger(payload.issue) || payload.issue <= 0) {
+      return yield* stop(`issue must be a positive integer, got: ${payload.issue}`);
+    }
+
     const stored = yield* step(
       "config",
       { returns: ConfigSchema },
@@ -185,6 +220,8 @@ workflow(
           forge: resolved.forge,
           baseBranch: resolved.baseBranch,
           autoMergeLowRisk: resolved.autoMergeLowRisk,
+          defaultProvider: resolved.defaultProvider,
+          defaultModel: resolved.defaultModel,
           modelsJson: JSON.stringify(resolved.models),
         };
       }),
@@ -196,6 +233,8 @@ workflow(
       forge: stored.forge,
       baseBranch: stored.baseBranch,
       autoMergeLowRisk: stored.autoMergeLowRisk,
+      defaultProvider: stored.defaultProvider,
+      defaultModel: stored.defaultModel,
       models: JSON.parse(stored.modelsJson) as FactoryConfig["models"],
     };
 
@@ -220,32 +259,44 @@ workflow(
     const worktree = yield* step(
       "worktree",
       { returns: WorktreeSchema },
-      Effect.sync(() => ensureWorktree(config.repoPath, payload.issue, config.baseBranch)),
+      Effect.sync(() => {
+        const wt = ensureWorktree(config.repoPath, payload.issue, config.baseBranch);
+        ownedWorktrees.add(worktreeKey(config.repoPath, payload.issue));
+        return wt;
+      }),
     );
 
-    let implementPass = 0;
+    let attempt = 0;
+    let buildFailCount = 0;
     let reviewPass = 0;
     let implementerThread: string | undefined;
     let lastBuild = { command: "", status: 1, output: "", passed: false };
-    let lastFindings = "";
+    let lastBuildError = "";
+    let lastReviewFindings = "";
+    let lastSummary = "";
     let lastCommit = "";
+    let lastDiff = "";
+    let approvedVerdicts: Array<{ role: string; verdict: string; commit: string }> = [];
     let approved = false;
 
-    while (implementPass < MAX_IMPLEMENT && !approved) {
-      implementPass += 1;
-      const implementName = `implement-${implementPass}`;
+    while (buildFailCount < MAX_BUILD_FAILURES && reviewPass < MAX_REVIEW && !approved) {
+      attempt += 1;
+      const implementName = `implement-${attempt}`;
+      const feedback = lastBuildError
+        ? `Fix this build/git check failure:\n${lastBuildError}`
+        : lastReviewFindings
+          ? `Fix these review findings:\n${lastReviewFindings}`
+          : "This is the first implement pass.";
+
       const facts = [
         `Issue #${issue.number}: ${issue.title}`,
         issue.body,
         `Work in this worktree only: ${worktree.path}`,
         `Branch: ${worktree.branch}. Base: ${worktree.baseRef}.`,
-        lastFindings ? `Fix these findings:\n${lastFindings}` : "This is the first implement pass.",
-        lastBuild.passed ? "" : lastBuild.output ? `Last build output:\n${lastBuild.output}` : "",
-        "Commit on the issue branch. Do not push to main. Do not merge.",
+        feedback,
+        "Commit cleanly on the issue branch. Do not push or open/update a PR/MR yourself; return your change summary in t3_submit_output and the runtime will push and open/update the change request. Do not push to main. Do not merge.",
         "Call t3_submit_output with branch, commit, and summary.",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+      ].join("\n\n");
 
       const brief = composeBrief({
         worker: prompts.implementer,
@@ -271,21 +322,68 @@ workflow(
             ...modelOption(config, "implementer"),
           });
       implementerThread = implemented.thread;
-      lastCommit = implemented.value.commit;
+      lastSummary = implemented.value.summary;
 
-      lastBuild = yield* step(
-        `build-${implementPass}`,
-        { returns: BuildSchema },
-        Effect.sync(() => runRepoBuild(config.factoryRoot, worktree.path)),
+      const gitCheck = yield* step(
+        `verify-git-${attempt}`,
+        {
+          returns: Schema.Struct({
+            ok: Schema.Boolean,
+            reason: Schema.String,
+            commit: Schema.String,
+          }),
+        },
+        Effect.sync(() => {
+          const branch = currentBranch(worktree.path);
+          if (branch !== worktree.branch) {
+            return {
+              ok: false,
+              reason: `Expected branch ${worktree.branch}, found ${branch || "(detached HEAD)"}`,
+              commit: "",
+            };
+          }
+          if (!isWorkingTreeClean(worktree.path)) {
+            return {
+              ok: false,
+              reason: "Working tree has uncommitted changes; commit or discard all files before build.",
+              commit: "",
+            };
+          }
+          const files = changedFiles(worktree.path, worktree.baseRef);
+          if (files.length === 0) {
+            return {
+              ok: false,
+              reason: `No committed changes found relative to ${worktree.baseRef}.`,
+              commit: "",
+            };
+          }
+          return { ok: true, reason: "", commit: headSha(worktree.path) };
+        }),
       );
 
-      if (!lastBuild.passed) {
-        lastFindings = `Build failed:\n${lastBuild.output}`;
+      if (!gitCheck.ok) {
+        buildFailCount += 1;
+        lastBuildError = gitCheck.reason;
         continue;
       }
 
-      yield* step(
-        `push-${implementPass}`,
+      lastBuild = yield* step(
+        `build-${attempt}`,
+        { returns: BuildSchema },
+        Effect.sync(() => runRepoBuild(config.factoryRoot, worktree.path, worktree.baseRef)),
+      );
+
+      if (!lastBuild.passed) {
+        buildFailCount += 1;
+        lastBuildError = lastBuild.output;
+        continue;
+      }
+
+      // Build passed: clear build error so it never leaks into reviewer prompts.
+      lastBuildError = "";
+
+      const pushedSha = yield* step(
+        `push-${attempt}`,
         { returns: Schema.String },
         Effect.sync(() => {
           pushBranch(worktree.path, worktree.branch);
@@ -294,9 +392,6 @@ workflow(
       );
 
       reviewPass += 1;
-      if (reviewPass > MAX_REVIEW) {
-        return yield* stop(`review pass limit (${MAX_REVIEW}) reached for issue #${payload.issue}`);
-      }
 
       const snapshot = yield* step(
         `review-input-${reviewPass}`,
@@ -308,64 +403,116 @@ workflow(
         },
         Effect.sync(() => ({
           diff: diffAgainst(worktree.path, worktree.baseRef),
-          commit: headSha(worktree.path),
+          commit: pushedSha,
         })),
       );
       lastCommit = snapshot.commit;
+      lastDiff = snapshot.diff;
 
-      const reviews = yield* within(
-        "builders",
-        { limit: 2 },
-        Effect.all(
-          REVIEWERS.map((role) =>
-            agent(`review-${role}-${reviewPass}`, {
-              project: worktree.path,
-              brief: composeBrief({
-                worker: prompts.reviewers[role],
-                stage: prompts.reviewStage,
-                facts: reviewFacts({
-                  issueTitle: issue.title,
-                  issueBody: issue.body,
-                  diff: snapshot.diff,
-                  commit: snapshot.commit,
-                  buildOutput: lastBuild.output,
-                  previousFindings: lastFindings,
-                }),
-              }),
-              returns: ReviewSchema,
-              timeout: "1 hour",
-              runtimeMode: "auto",
-              title: `${role} #${payload.issue} r${reviewPass}`,
-              ...modelOption(config, role),
-            }),
+      // Run each reviewer against its own detached-HEAD worktree and verify zero mutations.
+      const pairedReviews: Array<{
+        role: (typeof REVIEWERS)[number];
+        value: {
+          verdict: "approve" | "reject";
+          commit: string;
+          findings: Array<{ title: string; detail: string }>;
+          notes: Array<{ title: string; detail: string }>;
+        };
+      }> = [];
+
+      for (const role of REVIEWERS) {
+        const reviewWorktree = yield* step(
+          `review-worktree-${role}-${reviewPass}`,
+          { returns: Schema.String },
+          Effect.sync(() =>
+            createDetachedReviewWorktree(
+              config.repoPath,
+              payload.issue,
+              snapshot.commit,
+              `${role}-r${reviewPass}`,
+            ),
           ),
-          { concurrency: 2 },
-        ),
+        );
+
+        const review = yield* agent(`review-${role}-${reviewPass}`, {
+          project: reviewWorktree,
+          brief: composeBrief({
+            worker: prompts.reviewers[role],
+            stage: prompts.reviewStage,
+            facts: reviewFacts({
+              issueTitle: issue.title,
+              issueBody: issue.body,
+              baseRef: worktree.baseRef,
+              diff: snapshot.diff,
+              commit: snapshot.commit,
+              buildOutput: lastBuild.output,
+              previousFindings: lastReviewFindings,
+            }),
+          }),
+          returns: ReviewSchema,
+          timeout: "1 hour",
+          runtimeMode: "auto",
+          title: `${role} #${payload.issue} r${reviewPass}`,
+          ...modelOption(config, role),
+        });
+
+        const mutationCheck = yield* step(
+          `review-clean-${role}-${reviewPass}`,
+          { returns: Schema.Struct({ clean: Schema.Boolean, head: Schema.String }) },
+          Effect.sync(() => {
+            const clean = isWorkingTreeClean(reviewWorktree);
+            const head = headSha(reviewWorktree);
+            removeWorktreeAtPath(config.repoPath, reviewWorktree);
+            return { clean, head };
+          }),
+        );
+
+        if (!mutationCheck.clean || mutationCheck.head !== snapshot.commit) {
+          return yield* stop(
+            `read-only reviewer ${role} mutated its detached review worktree (clean=${mutationCheck.clean}, head=${mutationCheck.head})`,
+          );
+        }
+
+        pairedReviews.push({ role, value: review.value });
+      }
+
+      const rejected = pairedReviews.filter(
+        ({ value }) =>
+          value.verdict !== "approve" ||
+          value.commit !== snapshot.commit ||
+          value.findings.length > 0,
       );
 
-      const rejected = reviews.filter(
-        (review: { value: { verdict: string; commit: string } }) =>
-          review.value.verdict !== "approve" || review.value.commit !== snapshot.commit,
-      );
       if (rejected.length === 0) {
+        approvedVerdicts = pairedReviews.map(({ role, value }) => ({
+          role,
+          verdict: value.verdict,
+          commit: value.commit,
+        }));
         approved = true;
         break;
       }
-      lastFindings = rejected
-        .map((review: { value: { commit: string; verdict: string; findings: Array<{ title: string; detail: string }> } }, index: number) => {
-          const role = REVIEWERS[index] ?? `reviewer-${index}`;
-          const findings = review.value.findings.map((finding) => `- ${finding.title}: ${finding.detail}`).join("\n");
-          return `${role} rejected ${review.value.commit}:\n${findings || review.value.verdict}`;
+
+      lastReviewFindings = rejected
+        .map(({ role, value }) => {
+          const findings = value.findings.map((finding) => `- ${finding.title}: ${finding.detail}`).join("\n");
+          const mismatch =
+            value.commit !== snapshot.commit
+              ? `Reviewed commit ${value.commit} does not match head commit ${snapshot.commit}.`
+              : "";
+          const detail = [mismatch, findings || value.verdict].filter(Boolean).join("\n");
+          return `${role} rejected ${value.commit}:\n${detail}`;
         })
         .join("\n\n");
     }
 
     if (!approved) {
       return yield* stop(
-        `delivery blocked for issue #${payload.issue} after ${implementPass} implement pass(es) and ${reviewPass} review pass(es)`,
+        `delivery blocked for issue #${payload.issue} after ${buildFailCount} build failure(s) and ${reviewPass} review pass(es)`,
       );
     }
 
+    const changeBody = `Fixes #${issue.number}\n\n${lastSummary || issue.body}`;
     const change = yield* step(
       "open-change",
       { returns: ChangeSchema },
@@ -374,7 +521,7 @@ workflow(
           config.repo,
           {
             title: issue.title,
-            body: `Fixes #${issue.number}\n\n${issue.body}\n\nImplemented by Gungnir.`,
+            body: changeBody,
             sourceBranch: worktree.branch,
             targetBranch: config.baseBranch,
           },
@@ -390,27 +537,52 @@ workflow(
           files: Schema.Array(Schema.String),
           fileCount: Schema.Number,
           lines: Schema.Number,
+          hasBinary: Schema.Boolean,
+          issueEdited: Schema.Boolean,
         }),
       },
       Effect.sync(() => {
         const files = changedFiles(worktree.path, worktree.baseRef);
         const stats = diffStats(worktree.path, worktree.baseRef);
-        return { files, fileCount: stats.files, lines: stats.lines };
+        const latestIssue = getForge(config.forge, config.repoPath).readIssue(
+          config.repo,
+          issue.number,
+          config.repoPath,
+        );
+        return {
+          files,
+          fileCount: stats.files,
+          lines: stats.lines,
+          hasBinary: stats.hasBinary,
+          issueEdited: latestIssue.updatedAt !== issue.updatedAt,
+        };
       }),
     );
 
+    const riskWorktree = yield* step(
+      "risk-worktree",
+      { returns: Schema.String },
+      Effect.sync(() =>
+        createDetachedReviewWorktree(config.repoPath, payload.issue, lastCommit, "risk"),
+      ),
+    );
+
     const risk = yield* agent("risk-assessor", {
-      project: worktree.path,
+      project: riskWorktree,
       brief: composeBrief({
         worker: prompts.riskAssessor,
         stage: prompts.riskStage,
         facts: [
           `Issue #${issue.number}: ${issue.title}`,
           issue.body,
+          `Issue edited after work started: ${facts.issueEdited}`,
+          `Base ref: ${worktree.baseRef}`,
           `Head commit: ${lastCommit}`,
           `Changed files:\n${facts.files.join("\n")}`,
-          `Diff stats: ${facts.fileCount} files, ${facts.lines} lines`,
-          "Call t3_submit_output with risk, small, human_required, and reasons.",
+          `Diff stats: ${facts.fileCount} files, ${facts.lines} lines, binary=${facts.hasBinary}`,
+          `Review verdicts:\n${approvedVerdicts.map((r) => `- ${r.role}: ${r.verdict} (${r.commit})`).join("\n")}`,
+          `Diff against the base branch:\n${lastDiff || "(empty diff)"}`,
+          "Call t3_submit_output with risk, small, human_required, and reasons. Do not change the repository.",
         ].join("\n\n"),
       }),
       returns: RiskSchema,
@@ -420,21 +592,65 @@ workflow(
       ...modelOption(config, "risk-assessor"),
     });
 
+    const riskClean = yield* step(
+      "risk-clean",
+      { returns: Schema.Struct({ clean: Schema.Boolean, head: Schema.String }) },
+      Effect.sync(() => {
+        const clean = isWorkingTreeClean(riskWorktree);
+        const head = headSha(riskWorktree);
+        removeWorktreeAtPath(config.repoPath, riskWorktree);
+        return { clean, head };
+      }),
+    );
+
+    if (!riskClean.clean || riskClean.head !== lastCommit) {
+      return yield* stop(
+        `read-only risk-assessor mutated its detached worktree (clean=${riskClean.clean}, head=${riskClean.head})`,
+      );
+    }
+
     const ci = yield* step(
       "ci",
       { returns: CiSchema },
       Effect.sync(() => getForge(config.forge, config.repoPath).fetchCiStatus(config.repo, lastCommit, config.repoPath)),
     );
 
-    const protectedHit = touchesProtectedPaths(facts.files);
-    const tooBig = facts.lines > 400 || facts.fileCount > 15;
+    const protectedHit = touchesProtectedPaths(facts.files, config.factoryRoot);
+    const tooBig = facts.lines > 400 || facts.fileCount > 15 || facts.hasBinary;
     const lowRisk =
       risk.value.risk === "low" &&
       risk.value.small === true &&
       risk.value.human_required === false &&
       !protectedHit &&
       !tooBig &&
+      !facts.issueEdited &&
       ci.state === "passing";
+
+    yield* step(
+      "post-summary",
+      { returns: Schema.String },
+      Effect.sync(() => {
+        const summaryComment = [
+          `### Gungnir verification summary (commit \`${lastCommit}\`)`,
+          "",
+          "**Review verdicts:**",
+          ...approvedVerdicts.map((r) => `- \`${r.role}\`: **${r.verdict}**`),
+          "",
+          `**Risk:** \`${risk.value.risk}\` (small=${risk.value.small}, human_required=${risk.value.human_required})`,
+          `**Checks:** CI=${ci.state}, protected_paths=${protectedHit}, too_big=${tooBig}, binary=${facts.hasBinary}, issue_edited=${facts.issueEdited}`,
+          risk.value.reasons.length ? `**Reasons:** ${risk.value.reasons.join("; ")}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n");
+        getForge(config.forge, config.repoPath).postComment(
+          config.repo,
+          change.id,
+          summaryComment,
+          config.repoPath,
+        );
+        return "posted";
+      }),
+    );
 
     let authorized = false;
     if (lowRisk && config.autoMergeLowRisk) {
@@ -450,6 +666,8 @@ workflow(
           ci: ci.state,
           protectedHit,
           tooBig,
+          hasBinary: facts.hasBinary,
+          issueEdited: facts.issueEdited,
         },
         timeout: "7 days",
       });
@@ -463,14 +681,74 @@ workflow(
       return yield* stop(`merge not authorized for ${change.url}`);
     }
 
-    yield* step(
-      "merge",
-      { returns: Schema.String },
+    // Re-verify head SHA, issue edits, CI status, and protected-path approval label right before merge
+    // to close any TOCTOU window during human approval.
+    const preMerge = yield* step(
+      "pre-merge-check",
+      {
+        returns: Schema.Struct({
+          ok: Schema.Boolean,
+          reason: Schema.String,
+        }),
+      },
       Effect.sync(() => {
-        getForge(config.forge, config.repoPath).merge(config.repo, change.id, true, config.repoPath);
-        return change.url;
+        const forge = getForge(config.forge, config.repoPath);
+        const latestChange = forge.readChangeRequest(config.repo, change.id, config.repoPath);
+        if (latestChange.headSha !== lastCommit) {
+          return {
+            ok: false,
+            reason: `Head commit changed from ${lastCommit} to ${latestChange.headSha} during approval window.`,
+          };
+        }
+        const latestIssue = forge.readIssue(config.repo, issue.number, config.repoPath);
+        if (latestIssue.updatedAt !== issue.updatedAt) {
+          return {
+            ok: false,
+            reason: `Issue #${issue.number} was edited after work started (${issue.updatedAt} -> ${latestIssue.updatedAt}).`,
+          };
+        }
+        const latestCi = forge.fetchCiStatus(config.repo, lastCommit, config.repoPath);
+        if (latestCi.state !== "passing") {
+          return {
+            ok: false,
+            reason: `CI on ${lastCommit} is ${latestCi.state}, not passing.`,
+          };
+        }
+        if (protectedHit && !forge.hasApprovalLabel(config.repo, change.id, config.repoPath)) {
+          return {
+            ok: false,
+            reason: `Protected paths changed but factory-change-approved label is missing on ${change.url}.`,
+          };
+        }
+        return { ok: true, reason: "" };
       }),
     );
-    return { outcome: "merged", url: change.url, risk: risk.value.risk };
+
+    if (!preMerge.ok) {
+      return yield* stop(`pre-merge verification failed for ${change.url}: ${preMerge.reason}`);
+    }
+
+    const mergeResult = yield* step(
+      "merge",
+      { returns: Schema.Literals(["merged", "awaiting-forge-approval"]) },
+      Effect.sync(() => {
+        try {
+          getForge(config.forge, config.repoPath).merge(
+            config.repo,
+            change.id,
+            { authorized: true, expectedHeadSha: lastCommit },
+            config.repoPath,
+          );
+          return "merged" as const;
+        } catch (error) {
+          if (isBranchProtectionApprovalError(error)) {
+            return "awaiting-forge-approval" as const;
+          }
+          throw error;
+        }
+      }),
+    );
+
+    return { outcome: mergeResult, url: change.url, risk: risk.value.risk };
   }),
 );

@@ -1,13 +1,14 @@
-Decide how the change request merges.
+Prepare the merge-readiness handoff for a human maintainer.
 
-A pull request or merge request can merge without a human only when all of these are true:
+In Open Factory Spec v0.1, human approval is required by default and workers never merge pull requests or merge requests directly.
 
-- The risk is low and the change is small, and human_required is false.
-- All four reviews approved the current head commit.
+Verify every condition against the facts independently (do not trust the risk rating alone):
+
+- All four reviews approved the current head commit with zero findings.
 - CI is green on the current head commit.
-- The change request does not touch factory configuration, CI workflows, hooks, or guardrail scripts.
-- The issue text did not change after the work started.
+- Check changed files against `scripts/protected-paths.txt`: if any protected path changed, confirm the human-added `factory-change-approved` label is required.
+- Check diff size (over 400 changed lines, over 15 files, or binary files) and verify whether the issue text changed after work started.
 
-In every other case, the human approval gate opens.
+Post a short summary comment on the pull request or merge request with the four review verdicts, the risk result, and CI status, then open the `human_approval` gate so a human can approve and merge on the forge.
 
-The factory runtime cannot make the forge enforce these rules. Branch protection and the factory CI workflow do that. See the README, section "Deterministic gates". Never merge with admin rights or by bypassing branch protection.
+The factory runtime cannot make the forge enforce these rules. Branch protection, `CODEOWNERS`, and the factory CI workflows do that. See the README, section "Deterministic gates vs. LLM-judged gates". Never merge with admin rights or by bypassing branch protection.

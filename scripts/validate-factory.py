@@ -41,13 +41,33 @@ def frontmatter(path):
     text = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
     if not text.startswith("---\n"):
         raise ValueError("missing opening --- fence")
-    end = text.find("\n---", 3)
-    if end == -1:
+    rest = text[4:]
+    match = re.search(r"(?:^|\n)---(?:\n|$)", rest)
+    if not match:
         raise ValueError("missing closing --- fence")
-    fm = yaml.safe_load(text[4:end]) or {}
-    body = text[end + 4:]
-    body = body.split("\n", 1)[1] if "\n" in body else ""
+    fm = yaml.safe_load(rest[: match.start()]) or {}
+    if not isinstance(fm, dict):
+        raise ValueError("frontmatter must be a YAML mapping")
+    body = rest[match.end() :]
     return fm, body
+
+
+def _is_shared_ref(name):
+    return isinstance(name, str) and "/" in name
+
+
+def _is_safe_relative_file(root, rel_path):
+    if not isinstance(rel_path, str) or not rel_path:
+        return False
+    p = pathlib.PurePosixPath(rel_path)
+    if p.is_absolute() or ".." in p.parts:
+        return False
+    resolved = (root / rel_path).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        return False
+    return resolved.is_file()
 
 
 def main():
@@ -70,6 +90,9 @@ def main():
             errors.append(f"{label}: {loc}: {e.message}")
 
     factory = yaml.safe_load((root / "factory.yaml").read_text(encoding="utf-8"))
+    if not isinstance(factory, dict):
+        print("ERROR factory.yaml: root document must be a YAML mapping")
+        return 1
     validate("factory.schema.json", factory, "factory.yaml")
 
     workers = {}
@@ -89,12 +112,14 @@ def main():
     if (root / "automations").is_dir():
         for p in sorted((root / "automations").glob("*/automation.md")):
             try:
-                fm, _ = frontmatter(p)
+                fm, body = frontmatter(p)
             except ValueError as e:
                 errors.append(f"{p.relative_to(root)}: {e}")
                 continue
             automations[p.parent.name] = fm
             validate("automation.schema.json", fm, str(p.relative_to(root)))
+            if not fm.get("extends") and not body.strip():
+                errors.append(f"{p.relative_to(root)}: automation prompt body is empty")
 
     scorers = {}
     scorer_names = set()
@@ -115,87 +140,112 @@ def main():
 
     runners = set()
     if (root / "runners").is_dir():
-        for p in sorted((root / "runners").glob("*.y*ml")):
+        for p in sorted((root / "runners").glob("*.yaml")):
             runners.add(p.stem)
-            validate("runner.schema.json", yaml.safe_load(p.read_text(encoding="utf-8")), str(p.relative_to(root)))
+            doc = yaml.safe_load(p.read_text(encoding="utf-8"))
+            if not isinstance(doc, dict):
+                errors.append(f"{p.relative_to(root)}: runner document must be a YAML mapping")
+                continue
+            validate("runner.schema.json", doc, str(p.relative_to(root)))
 
     # Cross-file invariants.
+    declared_secrets = set(factory.get("secrets") or [])
+    for n, fm in workers.items():
+        for sec in fm.get("secrets") or []:
+            if sec not in declared_secrets:
+                errors.append(f"workers/{n}/worker.md: secret {sec!r} is not declared in factory.yaml secrets")
+
     foremen = [n for n, fm in workers.items() if fm.get("workerRole") == "foreman"]
     if len(foremen) != 1:
         errors.append(f"factory must have exactly one foreman, found {foremen}")
 
     bp = factory.get("blueprint")
+    all_names = []
     if bp:
         for n, fm in workers.items():
             if "spawnableBy" in fm:
                 errors.append(f"workers/{n}/worker.md: spawnableBy is not allowed when a blueprint is declared")
-        if bp.get("worker") not in foremen:
+        if not bp.get("extends") and bp.get("worker") not in foremen:
             errors.append(f"blueprint.worker {bp.get('worker')!r} must be the foreman")
 
-        all_names = []
         scopes = []
 
-        def collect(scope, owner, nested_workers):
-            scopes.append((scope, owner, nested_workers))
+        def collect(scope, owner):
+            scopes.append((scope, owner))
             for sname, st in (scope.get("stages") or {}).items():
                 all_names.append(sname)
                 if "stages" in st:
-                    collect(st, st.get("worker"), nested_workers | {st.get("worker")})
+                    collect(st, st.get("worker"))
 
-        collect(bp, bp.get("worker"), set())
+        collect(bp, bp.get("worker"))
         dup = {n for n in all_names if all_names.count(n) > 1}
         if dup:
             errors.append(f"stage names must be globally unique, duplicates: {sorted(dup)}")
 
-        for scope, owner, nested_workers in scopes:
+        for scope, owner in scopes:
             siblings = set((scope.get("stages") or {}).keys())
-            for t in _targets(scope.get("start", {}).get("to")):
-                if t not in siblings:
-                    errors.append(f"start.to target {t!r} is not a sibling stage in its scope")
+            if not scope.get("extends"):
+                for t in _targets(scope.get("start", {}).get("to")):
+                    if t not in siblings:
+                        errors.append(f"start.to target {t!r} is not a sibling stage in its scope")
             for sname, st in (scope.get("stages") or {}).items():
                 w = st.get("worker")
-                if w not in workers:
+                if w is None and st.get("extends"):
+                    pass
+                elif w not in workers and not _is_shared_ref(w):
                     errors.append(f"stage {sname}: worker {w!r} does not exist")
                 for t in _targets(st.get("to")):
-                    if t != "end" and t not in siblings:
+                    if t != "end" and t not in siblings and not scope.get("extends"):
                         errors.append(f"stage {sname}: to target {t!r} is not a sibling stage or 'end'")
                 pf = st.get("prompt")
-                if isinstance(pf, dict) and "file" in pf and not (root / pf["file"]).is_file():
-                    errors.append(f"stage {sname}: prompt file {pf['file']} does not exist")
+                if isinstance(pf, dict) and "file" in pf:
+                    if not _is_safe_relative_file(root, pf["file"]):
+                        errors.append(
+                            f"stage {sname}: prompt file {pf['file']!r} must be an existing relative path inside the factory"
+                        )
             if owner in foremen and scope is not bp:
                 errors.append("the foreman must not be staffed as the worker of a nested scope")
-            if not _reaches_end(scope):
+            if not scope.get("extends") and not _reaches_end(scope):
                 errors.append(f"end is not reachable from start in scope driven by {owner}")
 
     for n, fm in list(automations.items()):
         if "stage" in fm:
             if not bp:
                 errors.append(f"automations/{n}: targets a stage but there is no blueprint")
-            elif fm["stage"] not in all_names:
+            elif not bp.get("extends") and fm["stage"] not in all_names:
                 errors.append(f"automations/{n}: stage {fm['stage']!r} does not exist")
-        if "worker" in fm and fm["worker"] not in workers:
+        if "worker" in fm and fm["worker"] not in workers and not _is_shared_ref(fm["worker"]):
             errors.append(f"automations/{n}: worker {fm['worker']!r} does not exist")
 
     for n, fm in scorers.items():
         for s in fm.get("stages", []) or []:
-            if not bp or s not in all_names:
+            if not bp or (not bp.get("extends") and s not in all_names):
                 errors.append(f"scorers/{n}: stage {s!r} does not exist")
         for w in fm.get("workers", []) or []:
-            if w not in workers:
+            if w not in workers and not _is_shared_ref(w):
                 errors.append(f"scorers/{n}: worker {w!r} does not exist")
 
-    declared = {(r.get("owner"), r.get("name")) for r in factory.get("repositories", [])}
-    refs = []
+    code_forges = factory.get("codeForges") or []
+    multi_forge = len(code_forges) > 1
+    declared = set()
+    for r in factory.get("repositories", []):
+        if multi_forge and not r.get("codeForge"):
+            errors.append(f"repository {r} must declare codeForge when multiple codeForges are listed")
+        declared.add((r.get("owner"), r.get("name"), r.get("codeForge") if multi_forge else None))
+
     for fm in [factory.get("workerDefaults", {})] + list(workers.values()):
-        if fm.get("runner") and fm["runner"] not in runners and "/" not in fm["runner"]:
-            errors.append(f"runner {fm['runner']!r} is not defined in runners/")
-    if factory.get("scorerDefaults", {}).get("runner") not in (None, *runners):
+        runner = fm.get("runner")
+        if runner and runner not in runners and not _is_shared_ref(runner):
+            errors.append(f"runner {runner!r} is not defined in runners/")
+    scorer_runner = factory.get("scorerDefaults", {}).get("runner")
+    if scorer_runner and scorer_runner not in runners and not _is_shared_ref(scorer_runner):
         errors.append("scorerDefaults.runner is not defined in runners/")
+
     for h in factory.get("hooks", []) or []:
-        refs.append(h)
         repo = h.get("repository")
         if repo:
-            if (repo.get("owner"), repo.get("name")) not in declared:
+            key = (repo.get("owner"), repo.get("name"), repo.get("codeForge") if multi_forge else None)
+            if key not in declared:
                 errors.append(f"hook repository {repo} is not attached in factory.yaml repositories")
             if h["path"].startswith("/") or ".." in h["path"].split("/"):
                 errors.append(f"hook path {h['path']} must be relative without '..'")

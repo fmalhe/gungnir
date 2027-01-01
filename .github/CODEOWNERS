@@ -1,0 +1,30 @@
+# Gungnir Code Owners for protected factory, CI, hook, and guardrail paths.
+# Mirrors scripts/protected-paths.txt (parity enforced by scripts/test-guardrails.sh).
+# Replace @fmalhe with your repository's human maintainers or team before adopting.
+/factory.yaml @fmalhe
+/warp-factory-component-exports.yaml @fmalhe
+/imports/ @fmalhe
+/workers/ @fmalhe
+/stages/ @fmalhe
+/automations/ @fmalhe
+/skills/ @fmalhe
+/scorers/ @fmalhe
+/runners/ @fmalhe
+/webhooks/ @fmalhe
+/benchmarks/ @fmalhe
+/hooks/ @fmalhe
+/forges/ @fmalhe
+/runtimes/ @fmalhe
+/schemas/ @fmalhe
+/settings/ @fmalhe
+/scripts/ @fmalhe
+/.factory/ @fmalhe
+/.github/ @fmalhe
+/.gitlab/ @fmalhe
+/.gitlab-ci.yml @fmalhe
+/.cursor/ @fmalhe
+/CODEOWNERS @fmalhe
+/CLAUDE.md @fmalhe
+/AGENTS.md @fmalhe
+/.gitattributes @fmalhe
+/.gitmodules @fmalhe

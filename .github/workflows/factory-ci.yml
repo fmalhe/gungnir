@@ -2,7 +2,7 @@ name: factory-ci
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
 
@@ -18,6 +18,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Shell syntax
         run: |
@@ -56,25 +60,13 @@ jobs:
       - name: Guardrail tests
         run: bash scripts/test-guardrails.sh
 
-      - name: TypeScript syntax
+      - name: TypeScript syntax and module load
         run: node scripts/check-typescript.mjs
+
+      - name: Runtime and forge unit tests
+        run: node --test scripts/test-runtime.mjs
 
       # Replace or extend this step with the build and test commands of your repository,
       # for example: cargo test   or   ./mvnw verify
       - name: Repository tests
         run: echo "Add this repository's build and test commands here."
-
-  factory-change-approval:
-    name: factory-change-approval
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Require human approval for factory changes
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-        run: scripts/check-protected-paths.sh --forge github "$BASE_SHA" "$LABELS"

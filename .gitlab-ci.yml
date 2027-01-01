@@ -1,5 +1,13 @@
 # Gungnir factory CI for GitLab merge requests and main.
 # Mirrors .github/workflows/factory-ci.yml: repository checks plus a protected-path gate.
+#
+# Note on GitLab trust boundary:
+# - On GitLab Premium/Ultimate, enforce protected paths via Pipeline Execution Policies /
+#   Compliance Pipelines + CODEOWNERS + MR approval rules so an MR cannot weaken its own
+#   pipeline definition.
+# - On GitLab Community Edition, merge_request_event pipelines do not re-trigger on label
+#   add/remove; treat Maintainer-only merge on main (access level 40 vs Developer token 30)
+#   and autoMergeLowRisk=false as the authoritative human gate.
 
 stages:
   - checks
@@ -45,6 +53,7 @@ checks:
     - python3 scripts/validate-factory.py . --schemas schemas/open-factory-spec
     - bash scripts/test-guardrails.sh
     - node scripts/check-typescript.mjs
+    - node --test scripts/test-runtime.mjs
     # Replace or extend this line with the build and test commands of your repository,
     # for example: cargo test   or   ./mvnw verify
     - echo "Add this repository's build and test commands here."

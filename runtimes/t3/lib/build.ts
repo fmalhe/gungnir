@@ -1,8 +1,8 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { run } from "../../../forges/exec.ts";
-import { loadSkill, splitFrontmatter } from "./prompts.ts";
-import { readFileSync } from "node:fs";
+import { splitFrontmatter } from "./prompts.ts";
 
 export interface BuildResult {
   command: string;
@@ -11,58 +11,134 @@ export interface BuildResult {
   passed: boolean;
 }
 
-function commandsFromSkill(factoryRoot: string, worktree: string): string[] {
-  const skillPath = join(factoryRoot, "skills", "repo-build", "SKILL.md");
-  const text = existsSync(skillPath) ? readFileSync(skillPath, "utf8") : loadSkill(factoryRoot).body;
-  const { body } = splitFrontmatter(text);
-  const blocks = [...body.matchAll(/```sh\n([\s\S]*?)```/g)].map((match) => match[1].trim());
+const DEFAULT_FACTORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
+
+const SENSITIVE_EXACT_ENV = new Set([
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GITLAB_TOKEN",
+  "GLAB_TOKEN",
+  "CI_JOB_TOKEN",
+  "FACTORY_PR_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "OPENAI_API_KEY",
+  "GEMINI_API_KEY",
+]);
+
+export function sanitizedBuildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (SENSITIVE_EXACT_ENV.has(key)) continue;
+    if (key.startsWith("AWS_") || key.startsWith("GOOGLE_")) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function readTrustedSkill(factoryRoot: string, baseRef?: string): string {
+  const root = resolve(factoryRoot);
+  if (baseRef) {
+    const fromBase = run("git", ["show", `${baseRef}:skills/repo-build/SKILL.md`], {
+      cwd: root,
+      allowFail: true,
+    });
+    if (fromBase.status === 0 && fromBase.stdout.trim()) {
+      return fromBase.stdout;
+    }
+  }
+  const skillPath = join(root, "skills", "repo-build", "SKILL.md");
+  if (!existsSync(skillPath)) {
+    throw new Error(`Build skill not found at ${skillPath}`);
+  }
+  return readFileSync(skillPath, "utf8");
+}
+
+export function selectBuildScript(
+  skillText: string,
+  worktree: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (env.GUNGNIR_BUILD_CMD?.trim()) {
+    return env.GUNGNIR_BUILD_CMD.trim();
+  }
+  const { body } = splitFrontmatter(skillText);
+  const blocks = [...body.matchAll(/```(?:sh|bash|shell)[ \t]*\n([\s\S]*?)```/g)]
+    .map((match) => match[1].trim())
+    .filter(Boolean);
   if (blocks.length === 0) {
-    throw new Error("skills/repo-build/SKILL.md has no ```sh command block");
+    throw new Error("skills/repo-build/SKILL.md has no shell command block");
   }
 
   const has = (file: string) => existsSync(join(worktree, file));
   if (has("scripts/validate-factory.py") && has("factory.yaml")) {
-    return blocks[0].split("\n").map((line) => line.trim()).filter(Boolean);
+    return blocks[0];
   }
   if (has("Cargo.toml")) {
     const rust = blocks.find((block) => block.includes("cargo test"));
-    if (rust) return rust.split("\n").map((line) => line.trim()).filter(Boolean);
+    if (rust) return rust;
   }
   if (has("mvnw")) {
-    return ["./mvnw verify"];
+    const maven = blocks.find((block) => block.includes("./mvnw"));
+    return maven ?? "./mvnw verify";
   }
   if (has("gradlew")) {
-    return ["./gradlew check"];
+    const gradle = blocks.find((block) => block.includes("./gradlew"));
+    return gradle ?? "./gradlew check";
   }
-  return blocks[blocks.length - 1].split("\n").map((line) => line.trim()).filter(Boolean);
+  throw new Error(
+    `No supported build marker matched in ${worktree}. Add build commands to skills/repo-build/SKILL.md or set GUNGNIR_BUILD_CMD.`,
+  );
 }
 
-export function runRepoBuild(factoryRoot: string, worktree: string): BuildResult {
-  const commands = commandsFromSkill(factoryRoot, worktree);
-  const outputs: string[] = [];
-  for (const command of commands) {
-    const result = run("bash", ["-lc", command], { cwd: worktree, allowFail: true });
-    outputs.push(`$ ${command}\n${result.stdout}${result.stderr}`.trim());
-    if (result.status !== 0) {
-      return {
-        command: commands.join(" && "),
-        status: result.status,
-        output: outputs.join("\n\n"),
-        passed: false,
-      };
-    }
-  }
+export function runRepoBuild(
+  factoryRoot: string,
+  worktree: string,
+  baseRef?: string,
+): BuildResult {
+  const skillText = readTrustedSkill(factoryRoot, baseRef);
+  const script = selectBuildScript(skillText, worktree);
+  const result = run("bash", ["-euo", "pipefail", "-c", script], {
+    cwd: worktree,
+    env: sanitizedBuildEnv(),
+    allowFail: true,
+  });
+  const display = script
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" && ");
   return {
-    command: commands.join(" && "),
-    status: 0,
-    output: outputs.join("\n\n"),
-    passed: true,
+    command: display,
+    status: result.status,
+    output: `$ ${display}\n${result.stdout}${result.stderr}`.trim(),
+    passed: result.status === 0,
   };
 }
 
-const PROTECTED =
-  /^(factory\.yaml|imports\/|workers\/|stages\/|automations\/|skills\/|scorers\/|runners\/|webhooks\/|benchmarks\/|hooks\/|forges\/|runtimes\/|\.factory\/|\.github\/|\.gitlab-ci\.yml|scripts\/)/;
+export function loadProtectedPaths(factoryRoot: string = DEFAULT_FACTORY_ROOT): string[] {
+  const manifestPath = join(resolve(factoryRoot), "scripts", "protected-paths.txt");
+  if (!existsSync(manifestPath)) {
+    throw new Error(`Protected paths manifest not found: ${manifestPath}`);
+  }
+  const entries = readFileSync(manifestPath, "utf8")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (entries.length === 0) {
+    throw new Error(`Protected paths manifest is empty: ${manifestPath}`);
+  }
+  return entries;
+}
 
-export function touchesProtectedPaths(files: string[]): boolean {
-  return files.some((file) => PROTECTED.test(file));
+export function isProtectedPath(file: string, entries: string[]): boolean {
+  return entries.some((entry) => (entry.endsWith("/") ? file.startsWith(entry) : file === entry));
+}
+
+export function touchesProtectedPaths(
+  files: string[],
+  factoryRoot: string = DEFAULT_FACTORY_ROOT,
+): boolean {
+  const entries = loadProtectedPaths(factoryRoot);
+  return files.some((file) => isProtectedPath(file, entries));
 }

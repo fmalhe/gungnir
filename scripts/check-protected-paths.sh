@@ -10,16 +10,20 @@
 #   scripts/check-protected-paths.sh [--forge github|gitlab] <base-ref> [labels]
 #
 #   base-ref   commit or ref to compare against (for example origin/main)
-#   labels     JSON array of label names, or a comma-separated list (GitLab CI)
+#   labels     JSON array of label names (GitHub), or comma-separated list (GitLab)
 #
-# When base-ref is omitted, GitHub uses GITHUB_BASE_SHA / github.event and GitLab
+# When base-ref is omitted, GitHub uses GITHUB_BASE_SHA / BASE_SHA and GitLab
 # uses CI_MERGE_REQUEST_DIFF_BASE_SHA. When labels are omitted, GitHub uses
 # LABELS and GitLab uses CI_MERGE_REQUEST_LABELS.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROTECTED_FILE="${PROTECTED_PATHS_FILE:-${SCRIPT_DIR}/protected-paths.txt}"
+
 forge=""
 base=""
 labels=""
+labels_provided=0
 
 usage() {
   echo "usage: check-protected-paths.sh [--forge github|gitlab] <base-ref> [labels]" >&2
@@ -50,8 +54,9 @@ while [ $# -gt 0 ]; do
     *)
       if [ -z "$base" ]; then
         base="$1"
-      elif [ -z "$labels" ]; then
+      elif [ "$labels_provided" -eq 0 ]; then
         labels="$1"
+        labels_provided=1
       else
         echo "unexpected argument: $1" >&2
         usage
@@ -92,7 +97,7 @@ if [ -z "$base" ]; then
   exit 2
 fi
 
-if [ -z "$labels" ]; then
+if [ "$labels_provided" -eq 0 ]; then
   if [ "$forge" = "github" ]; then
     labels="${LABELS:-[]}"
   else
@@ -100,61 +105,91 @@ if [ -z "$labels" ]; then
   fi
 fi
 
-# Normalize labels to a JSON-like search space that always includes quoted names.
-normalize_labels() {
-  local raw="$1"
-  raw="$(printf '%s' "$raw" | tr -d '\n')"
-  if printf '%s' "$raw" | grep -q '^\['; then
-    printf '%s' "$raw"
-    return
-  fi
-  # Comma-separated GitLab labels -> JSON array of quoted names.
-  local IFS=','
-  local first=1
-  printf '['
-  # shellcheck disable=SC2086
-  for item in $raw; do
-    item="$(printf '%s' "$item" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-    [ -z "$item" ] && continue
-    if [ "$first" -eq 1 ]; then
-      first=0
-    else
-      printf ','
-    fi
-    printf '"%s"' "$item"
-  done
-  printf ']'
-}
-
-labels_json="$(normalize_labels "$labels")"
-
-protected_regex='^(factory\.yaml|imports/|workers/|stages/|automations/|skills/|scorers/|runners/|webhooks/|benchmarks/|hooks/|forges/|runtimes/|\.factory/|\.github/|\.gitlab-ci\.yml|scripts/)'
-
-changed="$(git diff --name-only "$base"...HEAD)"
-hits="$(printf '%s\n' "$changed" | grep -E "$protected_regex" || true)"
-
-noun="pull request"
-if [ "$forge" = "gitlab" ]; then
-  noun="merge request"
+if [ ! -f "$PROTECTED_FILE" ]; then
+  echo "Protected paths manifest not found: $PROTECTED_FILE" >&2
+  exit 2
 fi
 
-if [ -z "$hits" ]; then
-  echo "No protected factory paths changed."
-  exit 0
-fi
+# Use -c core.quotePath=false (prevents C-quoting non-ASCII paths) and --no-renames
+# (ensures moving a file out of a protected directory still reports the old path).
+changed="$(git -c core.quotePath=false diff --no-renames --name-only "$base"...HEAD)"
 
-echo "This ${noun} changes protected factory paths:"
-printf '  %s\n' $hits
+export GUNGNIR_FORGE_MODE="$forge"
+export GUNGNIR_LABELS_RAW="$labels"
+export GUNGNIR_CHANGED_FILES="$changed"
+export GUNGNIR_PROTECTED_FILE="$PROTECTED_FILE"
 
-if printf '%s' "$labels_json" | tr -d ' \n' | grep -q '"factory-change-approved"'; then
-  echo "Label factory-change-approved is present. A human approved this factory change."
-  exit 0
-fi
+python3 - <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
 
-msg="Factory configuration or guardrails changed. A human must review this ${noun} and add the label factory-change-approved."
-if [ "$forge" = "github" ]; then
-  echo "::error::${msg}"
-else
-  echo "ERROR: ${msg}"
-fi
-exit 1
+forge = os.environ["GUNGNIR_FORGE_MODE"]
+raw_labels = os.environ["GUNGNIR_LABELS_RAW"]
+changed_raw = os.environ["GUNGNIR_CHANGED_FILES"]
+protected_file = Path(os.environ["GUNGNIR_PROTECTED_FILE"])
+
+entries = []
+for line in protected_file.read_text(encoding="utf-8").splitlines():
+    entry = line.strip()
+    if not entry or entry.startswith("#"):
+        continue
+    entries.append(entry)
+
+if not entries:
+    print("ERROR: protected-paths manifest is empty", file=sys.stderr)
+    sys.exit(2)
+
+
+def is_protected(path: str) -> bool:
+    for entry in entries:
+        if entry.endswith("/"):
+            if path.startswith(entry):
+                return True
+        else:
+            if path == entry:
+                return True
+    return False
+
+
+changed_files = [line for line in changed_raw.splitlines() if line]
+hits = [path for path in changed_files if is_protected(path)]
+
+noun = "merge request" if forge == "gitlab" else "pull request"
+
+if not hits:
+    print("No protected factory paths changed.")
+    sys.exit(0)
+
+print(f"This {noun} changes protected factory paths:")
+for path in hits:
+    print(f"  {path}")
+
+approved = False
+if forge == "github":
+    try:
+        parsed = json.loads(raw_labels)
+    except Exception as exc:
+        print(f"ERROR: invalid GitHub labels JSON: {exc}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+        print("ERROR: GitHub labels must be a JSON array of strings", file=sys.stderr)
+        sys.exit(2)
+    approved = "factory-change-approved" in parsed
+else:
+    # GitLab CI_MERGE_REQUEST_LABELS is comma-separated; strip only outer spaces.
+    items = [item.strip() for item in raw_labels.split(",") if item.strip()]
+    approved = "factory-change-approved" in items
+
+if approved:
+    print("Label factory-change-approved is present. A human approved this factory change.")
+    sys.exit(0)
+
+msg = f"Factory configuration or guardrails changed. A human must review this {noun} and add the label factory-change-approved."
+if forge == "github":
+    print(f"::error::{msg}")
+else:
+    print(f"ERROR: {msg}")
+sys.exit(1)
+PY

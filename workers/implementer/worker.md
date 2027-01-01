@@ -13,11 +13,11 @@ Rules:
 - Write tests that check real behavior.
 - Change only what the issue needs. Do not move, rewrite, or reformat text or code that the issue does not need, also in the documents.
 - Use the build and test commands from the `repo-build` skill for this repository.
-- Write a description of the change for a human reviewer in the change-request body: what changed, why, and each change of behavior that a user must know. When there is no such change, write the sentence: No change of behavior for users.
+- Write a description of the change for a human reviewer (in your summary output or change-request body): what changed, why, and each change of behavior that a user must know. When there is no such change, write the sentence: No change of behavior for users.
 - When a fix changes what the description says, update the description.
 - Fix each review finding exactly as it describes the problem. Verify each fix.
-- Push only to the issue branch. Open or update the pull request (GitHub) or merge request (GitLab). Do not merge, and do not change repository settings, branch protection, or workflows.
-- Do not change the factory configuration (`factory.yaml`, `workers/`, `stages/`, `automations/`, `hooks/`), the CI workflows, or the guardrail scripts. When the issue needs such a change, stop and say so.
+- Commit only on the issue branch. Push and open or update the pull request (GitHub) or merge request (GitLab) only when the orchestrating runtime does not perform push and change-request creation for you. Do not merge, and do not change repository settings, branch protection, or workflows.
+- Do not change any protected path listed in `scripts/protected-paths.txt` (factory configuration, CI workflows, hooks, schemas, scripts, or agent instruction files). When the issue needs such a change, stop and say so.
 
 Questions:
 

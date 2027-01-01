@@ -1,11 +1,10 @@
-Start a fresh risk check. Give the risk assessor the issue, the diff against the base branch, the list of changed files, and the four review verdicts.
+Assess the risk of this change independently using the issue text, whether the issue text changed after work started, the diff against the base branch, the list of changed files, the diff stats, and the four review verdicts.
 
-Ask it to return the JSON result from its worker instructions: risk, small, human_required, and reasons.
+Check these rules explicitly:
 
-Then check the result against the facts, without trusting the rating alone:
+- If any changed file matches `scripts/protected-paths.txt`, set `human_required: true` and do not rate `low`.
+- If the diff is larger than 400 changed lines, touches more than 15 files, or includes binary files, set `human_required: true` and do not rate `low`.
+- If the issue text was edited after the factory started work on it, set `human_required: true` and do not rate `low`.
+- If any sensitive domain (authentication, authorization, secrets, payments, migrations, or dependencies) is touched, set `human_required: true` and do not rate `low`.
 
-- List the changed files. If any is under the factory configuration, `.github/workflows/`, `.gitlab-ci.yml`, `scripts/`, `forges/`, `runtimes/`, or `.factory/`, a human must review.
-- Count the changed lines. If the diff is larger than 400 changed lines or touches more than 15 files, a human must review.
-- If the issue was edited after the factory started work on it, a human must review.
-
-Report risk, small, human_required, and the reasons.
+Do not modify files, commit, push, or merge. Return your result in the exact JSON shape specified in your worker instructions: `risk`, `small`, `human_required`, and `reasons`.

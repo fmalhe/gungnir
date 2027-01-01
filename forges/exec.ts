@@ -6,14 +6,22 @@ export interface RunResult {
   stderr: string;
 }
 
+export function redactSensitive(text: string): string {
+  return text
+    .replace(/(PRIVATE-TOKEN|JOB-TOKEN|Authorization)\s*:\s*[^\s"']+/gi, "$1: [REDACTED]")
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-+/=]+/gi, "$1[REDACTED]")
+    .replace(/\b(glpat-[A-Za-z0-9_\-]+|ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|ghs_[A-Za-z0-9]+)\b/g, "[REDACTED]");
+}
+
 export function run(
   command: string,
   args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; allowFail?: boolean } = {},
+  options: { cwd?: string; env?: NodeJS.ProcessEnv; allowFail?: boolean; input?: string } = {},
 ): RunResult {
   const result = spawnSync(command, args, {
     cwd: options.cwd,
     env: options.env ?? process.env,
+    input: options.input,
     encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
   });
@@ -21,9 +29,9 @@ export function run(
   const stdout = result.stdout ?? "";
   const stderr = result.stderr ?? (result.error ? String(result.error) : "");
   if (!options.allowFail && status !== 0) {
-    throw new Error(
-      `${command} ${args.join(" ")} failed (${status}): ${stderr || stdout}`.trim(),
-    );
+    const safeArgs = args.map((arg) => redactSensitive(arg)).join(" ");
+    const safeDetail = redactSensitive(stderr || stdout);
+    throw new Error(`${command} ${safeArgs} failed (${status}): ${safeDetail}`.trim());
   }
   return { status, stdout, stderr };
 }
@@ -34,7 +42,9 @@ export function runJson<T>(command: string, args: string[], cwd?: string): T {
 }
 
 export function commandExists(command: string): boolean {
-  const result = spawnSync("sh", ["-c", `command -v ${command}`], { encoding: "utf8" });
+  const result = spawnSync("sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "--", command], {
+    encoding: "utf8",
+  });
   return (result.status ?? 1) === 0;
 }
 

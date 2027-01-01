@@ -1,13 +1,20 @@
 #!/usr/bin/env node
 /**
- * Syntax-check Gungnir TypeScript with Node's type stripper.
- * T3 workflow files use injected globals, so we only parse them; helper modules
- * are imported to catch load errors.
+ * Syntax-check Gungnir TypeScript with Node's type stripper and load-test every
+ * helper module plus runtimes/t3/gungnir-factory.ts (with lightweight T3 stubs).
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { stripTypeScriptTypes } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (major < 22 || (major === 22 && minor < 18)) {
+  console.error(
+    `Node >= 22.18.0 is required for native TypeScript stripping and ESM import (got ${process.versions.node}).`,
+  );
+  process.exit(1);
+}
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 process.chdir(repoRoot);
@@ -53,8 +60,52 @@ for (const file of helpers) {
   }
 }
 
+// Load-test runtimes/t3/gungnir-factory.ts with lightweight T3 ambient stubs so broken
+// relative imports or top-level initialization errors fail CI immediately.
+let registeredWorkflow = "";
+globalThis.Schema = {
+  String: {},
+  Number: {},
+  Boolean: {},
+  Struct: (shape) => shape,
+  Array: (item) => ({ item }),
+  Record: (k, v) => ({ k, v }),
+  Literals: (values) => ({ values }),
+  optional: (inner) => ({ optional: inner }),
+};
+globalThis.Effect = {
+  fn: (fn) => fn,
+  sync: (fn) => fn,
+  all: (xs) => xs,
+};
+globalThis.Option = {
+  isNone: (v) => v == null,
+};
+globalThis.T3 = {
+  workflow: (name) => {
+    registeredWorkflow = name;
+  },
+  step: () => {},
+  agent: () => {},
+  ask: () => {},
+  stop: () => {},
+  title: () => {},
+  within: () => {},
+};
+
+try {
+  await import(pathToFileURL(join(process.cwd(), "runtimes/t3/gungnir-factory.ts")).href);
+  if (registeredWorkflow !== "gungnir-factory") {
+    failed += 1;
+    console.error(`WORKFLOW runtimes/t3/gungnir-factory.ts did not register 'gungnir-factory'`);
+  }
+} catch (error) {
+  failed += 1;
+  console.error(`IMPORT runtimes/t3/gungnir-factory.ts: ${error instanceof Error ? error.message : error}`);
+}
+
 if (failed) {
   console.error(`${failed} TypeScript check(s) failed`);
   process.exit(1);
 }
-console.log(`Checked ${files.length} TypeScript files.`);
+console.log(`Checked ${files.length} TypeScript files (including gungnir-factory.ts module load).`);

@@ -45,9 +45,15 @@ export interface CreateChangeRequestInput {
   targetBranch: string;
 }
 
+export interface MergeOptions {
+  authorized: boolean;
+  expectedHeadSha: string;
+}
+
 export interface Forge {
   kind: ForgeKind;
   readIssue(repo: string, number: number, cwd?: string): IssueDetail;
+  readChangeRequest(repo: string, id: number, cwd?: string): ChangeRequest;
   createOrUpdateChangeRequest(
     repo: string,
     input: CreateChangeRequestInput,
@@ -58,7 +64,7 @@ export interface Forge {
   postComment(repo: string, id: number, body: string, cwd?: string): void;
   postReviewVerdict(repo: string, id: number, review: ReviewVerdict, cwd?: string): void;
   hasApprovalLabel(repo: string, id: number, cwd?: string): boolean;
-  merge(repo: string, id: number, authorized: boolean, cwd?: string): void;
+  merge(repo: string, id: number, options: MergeOptions, cwd?: string): void;
 }
 
 export const APPROVAL_LABEL = "factory-change-approved";

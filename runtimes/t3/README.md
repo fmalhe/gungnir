@@ -16,4 +16,6 @@ t3 workflow start gungnir-factory \
   --key 'issue/12/'
 ```
 
-Optional payload fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk`. Per-role models: `GUNGNIR_MODEL_IMPLEMENTER`, `GUNGNIR_PROVIDER_REVIEWER_SECURITY`, and the same pattern for the other roles.
+Optional payload fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`. Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER`, `GUNGNIR_PROVIDER_REVIEWER_SECURITY`, and the same pattern for the other roles.
+
+In v0.1, this workflow runs the delivery-through-merge pipeline on human-triaged `factory`-labeled issues directly on the host (secret-stripped builds and detached-HEAD review worktrees). Triage/spec stages and OCI container sandboxing are scheduled for v0.2.

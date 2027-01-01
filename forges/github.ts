@@ -1,4 +1,14 @@
-import { APPROVAL_LABEL, type ChangeRequest, type CiStatus, type CreateChangeRequestInput, type Forge, type IssueDetail, type ReviewVerdict } from "./types.ts";
+import {
+  APPROVAL_LABEL,
+  type ChangeRequest,
+  type CiState,
+  type CiStatus,
+  type CreateChangeRequestInput,
+  type Forge,
+  type IssueDetail,
+  type MergeOptions,
+  type ReviewVerdict,
+} from "./types.ts";
 import { run, runJson } from "./exec.ts";
 
 interface GhLabel {
@@ -24,6 +34,64 @@ interface GhPr {
   baseRefName: string;
   labels: GhLabel[];
   state: string;
+}
+
+export interface GhCombinedStatus {
+  state?: string;
+  statuses?: Array<{ context?: string; state?: string }>;
+}
+
+export interface GhCheckRun {
+  name?: string;
+  status?: string;
+  conclusion?: string | null;
+}
+
+const PASSING_CHECK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+
+/**
+ * Fail-closed CI aggregation combining GitHub Actions check-runs and legacy commit statuses.
+ */
+export function evaluateGitHubCiStatus(
+  combined: GhCombinedStatus,
+  checkRuns: GhCheckRun[],
+): CiState {
+  const statuses = combined.statuses ?? [];
+  let hasAny = false;
+  let hasPending = false;
+
+  for (const check of checkRuns) {
+    hasAny = true;
+    if (check.status !== "completed") {
+      hasPending = true;
+      continue;
+    }
+    if (!check.conclusion || !PASSING_CHECK_CONCLUSIONS.has(check.conclusion)) {
+      return "failing";
+    }
+  }
+
+  for (const st of statuses) {
+    hasAny = true;
+    if (st.state === "failure" || st.state === "error") {
+      return "failing";
+    }
+    if (st.state !== "success") {
+      hasPending = true;
+    }
+  }
+
+  if (statuses.length > 0 && (combined.state === "failure" || combined.state === "error")) {
+    return "failing";
+  }
+
+  if (!hasAny) {
+    return "none";
+  }
+  if (hasPending) {
+    return "pending";
+  }
+  return "passing";
 }
 
 function labelsOf(labels: GhLabel[] | undefined): string[] {
@@ -101,6 +169,10 @@ export const githubForge: Forge = {
     } satisfies IssueDetail;
   },
 
+  readChangeRequest(repo, id, cwd) {
+    return readPr(repo, id, cwd);
+  },
+
   createOrUpdateChangeRequest(repo, input: CreateChangeRequestInput, cwd) {
     const existing = findOpenPr(repo, input.sourceBranch, cwd);
     if (existing) {
@@ -137,25 +209,26 @@ export const githubForge: Forge = {
   },
 
   fetchCiStatus(repo, sha, cwd) {
-    const combined = runJson<{ state: string; statuses?: Array<{ context: string; state: string }> }>(
+    const combined = runJson<GhCombinedStatus>(
       "gh",
       ["api", `repos/${repo}/commits/${sha}/status`],
       cwd,
     );
-    const checks = run(
+    const pages = runJson<Array<{ check_runs?: GhCheckRun[] }>>(
       "gh",
-      ["api", `repos/${repo}/commits/${sha}/check-runs`, "--jq", "[.check_runs[] | {name, status, conclusion}]"],
-      { cwd, allowFail: true },
+      ["api", "--paginate", "--slurp", `repos/${repo}/commits/${sha}/check-runs?per_page=100`],
+      cwd,
     );
-    let state: CiStatus["state"] = "none";
-    if (combined.state === "success") state = "passing";
-    else if (combined.state === "failure" || combined.state === "error") state = "failing";
-    else if (combined.state === "pending") state = "pending";
+    const checkRuns = pages.flatMap((page) => page.check_runs ?? []);
+    const state = evaluateGitHubCiStatus(combined, checkRuns);
     return {
       state,
       sha,
-      details: JSON.stringify({ combined, checks: checks.stdout }),
-    };
+      details: JSON.stringify({
+        combined,
+        checks: checkRuns.map((c) => ({ name: c.name, status: c.status, conclusion: c.conclusion })),
+      }),
+    } satisfies CiStatus;
   },
 
   postComment(repo, id, body, cwd) {
@@ -163,20 +236,34 @@ export const githubForge: Forge = {
   },
 
   postReviewVerdict(repo, id, review: ReviewVerdict, cwd) {
-    const event = review.verdict === "approve" ? "COMMENT" : "COMMENT";
     const body = `**${review.role} review: ${review.verdict}** (commit \`${review.commit}\`)\n\n${review.body}`;
     run("gh", ["pr", "review", String(id), "--repo", repo, "--comment", "--body", body], { cwd });
-    void event;
   },
 
   hasApprovalLabel(repo, id, cwd) {
     return readPr(repo, id, cwd).labels.includes(APPROVAL_LABEL);
   },
 
-  merge(repo, id, authorized, cwd) {
-    if (!authorized) {
+  merge(repo, id, options: MergeOptions, cwd) {
+    if (!options.authorized) {
       throw new Error("Refusing to merge: merge was not explicitly authorized");
     }
-    run("gh", ["pr", "merge", String(id), "--repo", repo, "--squash"], { cwd });
+    if (!options.expectedHeadSha) {
+      throw new Error("Refusing to merge: expectedHeadSha is required");
+    }
+    run(
+      "gh",
+      [
+        "pr",
+        "merge",
+        String(id),
+        "--repo",
+        repo,
+        "--squash",
+        "--match-head-commit",
+        options.expectedHeadSha,
+      ],
+      { cwd },
+    );
   },
 };

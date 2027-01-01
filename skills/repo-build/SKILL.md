@@ -12,6 +12,8 @@ Run the commands for the language of this repository. The build command must com
 ```sh
 python3 scripts/validate-factory.py . --schemas schemas/open-factory-spec
 bash scripts/test-guardrails.sh
+node scripts/check-typescript.mjs
+node --test scripts/test-runtime.mjs
 ```
 
 ## Rust

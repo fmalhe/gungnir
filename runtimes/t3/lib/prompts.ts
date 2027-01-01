@@ -23,12 +23,13 @@ export function splitFrontmatter(text: string): { frontmatter: string; body: str
   if (!normalized.startsWith("---\n")) {
     return { frontmatter: "", body: normalized.trim() };
   }
-  const end = normalized.indexOf("\n---", 3);
-  if (end === -1) {
+  const rest = normalized.slice(4);
+  const match = rest.match(/^([\s\S]*?)\n---(?:\n|$)/);
+  if (!match) {
     return { frontmatter: "", body: normalized.trim() };
   }
-  const frontmatter = normalized.slice(4, end).trim();
-  const body = normalized.slice(end + 4).replace(/^\n/, "").trim();
+  const frontmatter = match[1].trim();
+  const body = rest.slice(match[0].length).trim();
   return { frontmatter, body };
 }
 
