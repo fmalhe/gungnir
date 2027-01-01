@@ -1,0 +1,7 @@
+description: Linux sandbox with git and common build tools.
+platform:
+  os: linux
+  linux:
+    dockerImage: ubuntu:24.04
+setupCommands:
+  - apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates

@@ -1,0 +1,80 @@
+name: factory-ci
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  checks:
+    name: checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Shell syntax
+        run: |
+          for f in scripts/*.sh scripts/github/*.sh scripts/gitlab/*.sh hooks/cursor/*.sh forges/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Validate YAML and JSON
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import glob, json, sys, yaml
+          bad = 0
+          for f in sorted(glob.glob("**/*.yaml", recursive=True) + glob.glob("**/*.yml", recursive=True)):
+              if f.startswith(".git/"):
+                  continue
+              try:
+                  yaml.safe_load(open(f, encoding="utf-8"))
+              except Exception as e:
+                  bad += 1
+                  print(f"INVALID YAML {f}: {e}")
+          for f in sorted(glob.glob("**/*.json", recursive=True)):
+              try:
+                  json.load(open(f, encoding="utf-8"))
+              except Exception as e:
+                  bad += 1
+                  print(f"INVALID JSON {f}: {e}")
+          sys.exit(1 if bad else 0)
+          PY
+
+      - name: Validate Open Factory Spec
+        run: |
+          python3 -m pip install --quiet pyyaml jsonschema referencing
+          python3 scripts/validate-factory.py . --schemas schemas/open-factory-spec
+
+      - name: Guardrail tests
+        run: bash scripts/test-guardrails.sh
+
+      - name: TypeScript syntax
+        run: node scripts/check-typescript.mjs
+
+      # Replace or extend this step with the build and test commands of your repository,
+      # for example: cargo test   or   ./mvnw verify
+      - name: Repository tests
+        run: echo "Add this repository's build and test commands here."
+
+  factory-change-approval:
+    name: factory-change-approval
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require human approval for factory changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: scripts/check-protected-paths.sh --forge github "$BASE_SHA" "$LABELS"

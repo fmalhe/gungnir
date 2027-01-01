@@ -1,0 +1,242 @@
+schemaVersion: "0.2.0"
+name: gungnir
+description: >-
+  Bruno Bossola's RossumWorks workflow (one persistent implementer, four independent
+  fresh-context reviewers, a separate risk check, and auto-merge only for small low-risk
+  changes) expressed as an Open Factory Spec v0.2.0 Factory. Deterministic gates that OFS
+  cannot enforce live in forge branch protection and CI (see .github/, .gitlab-ci.yml, and scripts/).
+
+codeForges:
+  - github
+  - gitlab
+
+# Replace with the repositories this Factory works on.
+# When codeForges lists more than one forge, every repository must declare codeForge.
+repositories:
+  - owner: fmalhe
+    name: gungnir
+    codeForge: github
+
+# Secret names only. Values are managed by the runtime.
+# FACTORY_PR_TOKEN: may push branches and open pull/merge requests, but cannot merge or change settings.
+secrets:
+  - FACTORY_PR_TOKEN
+
+# Factory-level hooks are appended to every worker's hooks; no worker can remove them.
+# Requires a runtime that supports the "cursor" hook format. See hooks/cursor/README.md.
+hooks:
+  - format: cursor
+    repository:
+      owner: fmalhe
+      name: gungnir
+      codeForge: github
+    path: hooks/cursor
+    strict: true
+    onAsk: deny
+
+workerDefaults:
+  model: claude-sonnet-4-6
+  runner: linux-standard
+
+scorerDefaults:
+  model: claude-haiku-4-5
+  runner: linux-standard
+
+blueprint:
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      displayName: Triage
+      worker: foreman
+      inputs: The issue that carries the factory label, with its comments.
+      outputs: >-
+        One of: small (well-scoped, one concern), large (needs a spec), or
+        unclear (ambiguous, blocked, or out of scope), plus the acceptance criteria.
+      prompt:
+        file: stages/triage.md
+      to:
+        - stage: delivery
+          when: The issue is small and well-scoped, with clear acceptance criteria.
+        - stage: spec
+          when: The issue is larger, spans several modules, or needs a design before coding.
+        - stage: blocked
+          when: The issue is ambiguous, blocked, or out of scope for the factory.
+
+    spec:
+      displayName: Spec
+      worker: foreman
+      inputs: The triaged issue.
+      outputs: A short technical spec with acceptance criteria and the files likely to change.
+      prompt:
+        file: stages/spec.md
+      gates:
+        spec_approval:
+          prompt: >-
+            Review the spec for this issue. Reply 'approved' to start implementation,
+            'revise' with the changes you want, or 'reject' to stop.
+          outputs: "'approved', 'revise' with requested changes, or 'reject'."
+      to:
+        - stage: spec
+          when: The human answered 'revise'.
+        - stage: delivery
+          when: The human answered 'approved'.
+        - stage: blocked
+          when: The human answered 'reject'.
+
+    delivery:
+      displayName: Implement, build, review, assess risk
+      description: >-
+        Nested loop driven by the implementer, so one implementer session keeps its context
+        across fixes. Reviewers and the risk assessor run as fresh child runs.
+      worker: implementer
+      start:
+        to: implement
+      stages:
+        implement:
+          worker: implementer
+          inputs: The issue, the approved spec if any, and findings from the last failed build or rejected review.
+          outputs: The change on the issue branch and a description for the human reviewer.
+          prompt:
+            file: stages/implement.md
+          to: build
+
+        build:
+          displayName: Build and test
+          worker: implementer
+          inputs: The current change on the issue branch.
+          outputs: The build command used, its exit status, and the test output.
+          prompt:
+            file: stages/build.md
+          to:
+            - stage: review-correctness
+              when: The build command passed.
+            - stage: implement
+              when: The build failed, and the implement stage has been entered fewer than 3 times for this issue.
+            - stage: delivery-blocked
+              when: The build failed, and the implement stage has been entered 3 times for this issue.
+
+        review-correctness:
+          worker: reviewer-correctness
+          inputs: The issue, the diff against the base branch, and the build and test output.
+          outputs: "Verdict approve or reject, with findings, tied to the reviewed commit."
+          prompt:
+            file: stages/review.md
+          to:
+            - stage: review-security
+              when: The correctness review approved.
+            - stage: implement
+              when: The correctness review rejected, and the review stage has been entered fewer than 10 times for this issue.
+            - stage: delivery-blocked
+              when: The correctness review rejected, and the review stage has been entered 10 times for this issue.
+
+        review-security:
+          worker: reviewer-security
+          inputs: The issue, the diff against the base branch, and the build and test output.
+          outputs: "Verdict approve or reject, with findings, tied to the reviewed commit."
+          prompt:
+            file: stages/review.md
+          to:
+            - stage: review-architecture
+              when: The security review approved.
+            - stage: implement
+              when: The security review rejected, and the review stage has been entered fewer than 10 times for this issue.
+            - stage: delivery-blocked
+              when: The security review rejected, and the review stage has been entered 10 times for this issue.
+
+        review-architecture:
+          worker: reviewer-architecture
+          inputs: The issue, the diff against the base branch, and the build and test output.
+          outputs: "Verdict approve or reject, with findings, tied to the reviewed commit."
+          prompt:
+            file: stages/review.md
+          to:
+            - stage: review-quality
+              when: The architecture review approved.
+            - stage: implement
+              when: The architecture review rejected, and the review stage has been entered fewer than 10 times for this issue.
+            - stage: delivery-blocked
+              when: The architecture review rejected, and the review stage has been entered 10 times for this issue.
+
+        review-quality:
+          worker: reviewer-quality
+          inputs: The issue, the diff against the base branch, and the build and test output.
+          outputs: "Verdict approve or reject, with findings, tied to the reviewed commit."
+          prompt:
+            file: stages/review.md
+          to:
+            - stage: assess-risk
+              when: The quality review approved, so all four reviews approved the current commit.
+            - stage: implement
+              when: The quality review rejected, and the review stage has been entered fewer than 10 times for this issue.
+            - stage: delivery-blocked
+              when: The quality review rejected, and the review stage has been entered 10 times for this issue.
+
+        assess-risk:
+          displayName: Risk check
+          worker: risk-assessor
+          inputs: The issue, the diff against the base branch, the list of changed files, and the review verdicts.
+          outputs: "Risk low, medium, or high; small true or false; and whether a human must review."
+          prompt:
+            file: stages/risk.md
+          to: end
+
+        delivery-blocked:
+          displayName: Delivery blocked
+          worker: implementer
+          inputs: The last build failure or review findings.
+          outputs: A short summary of why the work stopped and what a human must decide.
+          prompt: >-
+            Stop work on this issue. Summarize the last build failure or review findings,
+            what was tried, and the decision a human must make. Do not change the code.
+          to: end
+      to:
+        - stage: merge
+          when: The risk check completed.
+        - stage: blocked
+          when: The delivery loop stopped at delivery-blocked.
+
+    merge:
+      displayName: Merge decision
+      worker: foreman
+      inputs: The change request (pull request or merge request), the four review verdicts, the risk result, and the CI status.
+      outputs: Merged, waiting for a human, or blocked.
+      prompt:
+        file: stages/merge.md
+      gates:
+        human_approval:
+          when: >-
+            The change is not both low risk and small, or it touches factory configuration,
+            CI workflows, hooks, or guardrail scripts, or the issue text changed after work
+            started, or the diff is larger than the safe threshold, or CI is not green on the
+            current head commit.
+          prompt: >-
+            Review the change request, the four review verdicts, the risk result, and CI.
+            Reply 'approved' to allow the merge, or 'reject' to stop.
+          outputs: "'approved' to merge, or 'reject' to stop."
+      to:
+        - stage: report
+          when: The change was merged, or the human answered 'approved'.
+        - stage: blocked
+          when: The human answered 'reject', or the merge could not be completed.
+
+    blocked:
+      displayName: Blocked
+      worker: foreman
+      inputs: The reason the work stopped.
+      outputs: A comment on the issue that asks the owner for the decision needed.
+      prompt: >-
+        Comment on the issue with the reason the work stopped and the decision the owner
+        must make. Give numbered options and a recommendation. Do not change code.
+      to: end
+
+    report:
+      displayName: Report
+      worker: foreman
+      inputs: The final state of the issue and its change request.
+      outputs: A short status comment on the issue with links to the pull request or merge request.
+      prompt: >-
+        Comment on the issue with the result: merged, or approved and ready to merge.
+        Link the pull request or merge request and state the risk result. Keep it short.
+      to: end

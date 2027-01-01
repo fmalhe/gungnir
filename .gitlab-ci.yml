@@ -1,0 +1,61 @@
+# Gungnir factory CI for GitLab merge requests and main.
+# Mirrors .github/workflows/factory-ci.yml: repository checks plus a protected-path gate.
+
+stages:
+  - checks
+  - approval
+
+variables:
+  GIT_DEPTH: "0"
+
+.factory-image:
+  image: node:22-bookworm
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq git python3 python3-pip ca-certificates >/dev/null
+    - python3 -m pip install --quiet --break-system-packages pyyaml jsonschema referencing
+
+checks:
+  extends: .factory-image
+  stage: checks
+  script:
+    - |
+      for f in scripts/*.sh scripts/github/*.sh scripts/gitlab/*.sh hooks/cursor/*.sh forges/*.sh; do
+        bash -n "$f"
+      done
+    - |
+      python3 - <<'PY'
+      import glob, json, sys, yaml
+      bad = 0
+      for f in sorted(glob.glob("**/*.yaml", recursive=True) + glob.glob("**/*.yml", recursive=True)):
+          if f.startswith(".git/"):
+              continue
+          try:
+              yaml.safe_load(open(f, encoding="utf-8"))
+          except Exception as e:
+              bad += 1
+              print(f"INVALID YAML {f}: {e}")
+      for f in sorted(glob.glob("**/*.json", recursive=True)):
+          try:
+              json.load(open(f, encoding="utf-8"))
+          except Exception as e:
+              bad += 1
+              print(f"INVALID JSON {f}: {e}")
+      sys.exit(1 if bad else 0)
+      PY
+    - python3 scripts/validate-factory.py . --schemas schemas/open-factory-spec
+    - bash scripts/test-guardrails.sh
+    - node scripts/check-typescript.mjs
+    # Replace or extend this line with the build and test commands of your repository,
+    # for example: cargo test   or   ./mvnw verify
+    - echo "Add this repository's build and test commands here."
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+factory-change-approval:
+  extends: .factory-image
+  stage: approval
+  script:
+    - scripts/check-protected-paths.sh --forge gitlab "${CI_MERGE_REQUEST_DIFF_BASE_SHA}" "${CI_MERGE_REQUEST_LABELS}"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
