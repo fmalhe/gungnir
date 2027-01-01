@@ -74,10 +74,11 @@ This is the recommended local runtime. Workflows are a Labs feature in T3 Code.
 
 1. Copy this Factory into the repository the factory should work on, or keep it here and point `repoPath` at the target repo.
 2. Edit `skills/repo-build/SKILL.md` with that repository's build and test commands (or set `GUNGNIR_BUILD_CMD`).
-3. Enable T3 workflows, then point the server at the runtime folder:
+3. Enable T3 workflows (`Settings -> Labs -> Workflows`, or `"workflowsEnabled": true` in `~/.t3/userdata/settings.json`), register the target repository as a T3 project with a default model configured (or pass per-role model overrides), and point the server at the runtime folder:
 
 ```sh
 export T3CODE_WORKFLOWS=/path/to/gungnir/runtimes/t3
+t3 project add /path/to/repo
 ```
 
 4. Authenticate the forge CLI (`gh auth login` or `glab auth login`).
@@ -89,9 +90,9 @@ t3 workflow start gungnir-factory \
   --key 'issue/12/'
 ```
 
-Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`. Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER` and `GUNGNIR_PROVIDER_REVIEWER_SECURITY`.
+Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`. Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER` and `GUNGNIR_PROVIDER_REVIEWER_SECURITY` (using T3 provider instance IDs such as `claudeAgent` or `codex`; `GUNGNIR_PROVIDER` defaults to `claudeAgent`).
 
-The workflow creates an isolated git worktree per issue, reuses one implementer thread across fixes (hard caps: **3 build failures**, **10 review passes**), runs a secret-stripped deterministic build from the trusted base `SKILL.md`, runs four fresh reviewers and a risk assessor against detached-HEAD worktrees with mutation checks, posts a verification summary to the PR/MR, and re-verifies head SHA, issue edits, CI status, and approval labels right before a SHA-pinned merge. If strict branch protection still requires a forge-side human approval, T3 returns `{ outcome: "awaiting-forge-approval" }` cleanly.
+The workflow creates an isolated git worktree per issue (attached to the registered T3 project via `existing_worktree` and tracked in `T3.store` for restart-safe cleanup), reuses one implementer thread across fixes (hard caps: **3 build failures**, **10 review passes**), runs a secret-stripped deterministic build from the trusted base `SKILL.md`, runs four fresh reviewers and a risk assessor against detached-HEAD worktrees with mutation checks, posts a verification summary to the PR/MR, and re-verifies head SHA, issue edits, CI status, and approval labels right before a SHA-pinned merge. If strict branch protection still requires a forge-side human approval, T3 returns `{ outcome: "awaiting-forge-approval" }` cleanly.
 
 ## Quickstart: Open Factory Spec (v0.2.0)
 

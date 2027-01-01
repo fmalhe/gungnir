@@ -271,3 +271,32 @@ test("splitFrontmatter requires standalone --- closing line", () => {
   assert.match(parsed.frontmatter, /----not a fence/);
   assert.equal(parsed.body, "Body text");
 });
+
+test("resolveConfig defaults provider instanceId to T3 claudeAgent", () => {
+  const cfg = resolveConfig(
+    {
+      issue: 9,
+      repoPath: REPO_ROOT,
+      factoryRoot: REPO_ROOT,
+      forge: "github",
+      repo: "fmalhe/gungnir",
+      models: { implementer: { model: "claude-sonnet-4-6" } },
+    },
+    {},
+  );
+  assert.equal(cfg.defaultProvider, "claudeAgent");
+  assert.deepEqual(agentModel(cfg, "implementer"), {
+    instanceId: "claudeAgent",
+    model: "claude-sonnet-4-6",
+  });
+});
+
+test("gungnir-factory.ts uses registered project + existing_worktree and durable T3.store", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(join(REPO_ROOT, "runtimes", "t3", "gungnir-factory.ts"), "utf8");
+  assert.doesNotMatch(source, /project:\s*(worktree\.path|reviewWorktree|riskWorktree)\b/);
+  assert.match(source, /type:\s*"existing_worktree"/);
+  assert.match(source, /store\.entry\(/);
+  assert.doesNotMatch(source, /ownedWorktrees\s*=\s*new Set/);
+});
+
