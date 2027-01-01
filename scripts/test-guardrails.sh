@@ -67,7 +67,7 @@ pass "github mode accepts factory-change-approved"
 # Auto-detect GitHub Actions
 (
   cd "$gh_repo"
-  GITHUB_ACTIONS=true "$root/scripts/check-protected-paths.sh" "$base" '["factory-change-approved"]'
+  env -u GITLAB_CI GITHUB_ACTIONS=true "$root/scripts/check-protected-paths.sh" "$base" '["factory-change-approved"]'
 ) || fail "auto-detect GITHUB_ACTIONS failed"
 pass "auto-detects GITHUB_ACTIONS"
 
@@ -93,10 +93,12 @@ pass "gitlab mode rejects protected paths without label"
 ) || fail "gitlab mode should accept comma-separated factory-change-approved"
 pass "gitlab mode accepts comma-separated approval label"
 
-# Auto-detect GitLab CI, labels from env
+# Auto-detect GitLab CI, labels from env.
+# Clear GitHub Actions vars so this still exercises GitLab detection when the
+# suite itself runs on a GitHub Actions runner.
 (
   cd "$gl_repo"
-  GITLAB_CI=true CI_MERGE_REQUEST_LABELS="factory-change-approved" \
+  env -u GITHUB_ACTIONS -u LABELS GITLAB_CI=true CI_MERGE_REQUEST_LABELS="factory-change-approved" \
     "$root/scripts/check-protected-paths.sh" "$gl_base"
 ) || fail "auto-detect GITLAB_CI failed"
 pass "auto-detects GITLAB_CI and CI_MERGE_REQUEST_LABELS"
