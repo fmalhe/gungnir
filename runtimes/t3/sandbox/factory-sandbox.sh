@@ -155,7 +155,7 @@ collect_forwarded_gungnir_envs() {
   local var
   while IFS= read -r var; do
     case "$var" in
-      GUNGNIR_MODEL|GUNGNIR_PROVIDER|GUNGNIR_MODEL_*|GUNGNIR_PROVIDER_*|GUNGNIR_BUILD_CMD|GUNGNIR_BASE_BRANCH|GUNGNIR_AUTO_MERGE_LOW_RISK|GUNGNIR_IMPLEMENTER_RUNTIME_MODE)
+      GUNGNIR_MODEL|GUNGNIR_PROVIDER|GUNGNIR_MODEL_*|GUNGNIR_PROVIDER_*|GUNGNIR_BUILD_CMD|GUNGNIR_FAST_BUILD_CMD|GUNGNIR_POLISH_FIX_CMD|GUNGNIR_POLISH_VERIFY_CMD|GUNGNIR_DEFERRED_POLISH|GUNGNIR_MAX_POLISH_PASSES|GUNGNIR_AUDIT_CONVENTIONS|GUNGNIR_BASE_BRANCH|GUNGNIR_AUTO_MERGE_LOW_RISK|GUNGNIR_IMPLEMENTER_RUNTIME_MODE)
         if [ -n "${!var:-}" ]; then
           host_envs+=("${var}=${!var}")
         fi
@@ -201,15 +201,17 @@ WORKFLOWS_DIR="${FACTORY_DIR}/runtimes/t3"
 
 mkdir -p "$HOME/.t3/workflows" "$HOME/.t3"
 
-# Fallback loader for SSH-started T3 servers that do not inherit T3CODE_WORKFLOWS.
+# Fallback loaders for SSH-started T3 servers that do not inherit T3CODE_WORKFLOWS.
 # Preferred path is T3CODE_WORKFLOWS=/opt/gungnir/runtimes/t3 (set below).
-LOADER="$HOME/.t3/workflows/gungnir-factory.ts"
-rm -f "$LOADER"
-cat > "$LOADER" <<EOF
-// Managed by Gungnir factory-sandbox.sh — loads the read-only factory workflow.
-import "${FACTORY_DIR}/runtimes/t3/gungnir-factory.ts";
+for WF_FILE in gungnir-factory.ts gungnir-lite.ts; do
+  LOADER="$HOME/.t3/workflows/${WF_FILE}"
+  rm -f "$LOADER"
+  cat > "$LOADER" <<EOF
+// Managed by Gungnir factory-sandbox.sh — loads the read-only Gungnir workflow.
+import "${FACTORY_DIR}/runtimes/t3/${WF_FILE}";
 EOF
-chmod 444 "$LOADER"
+  chmod 444 "$LOADER"
+done
 
 # Persist defaults in ~/.t3/service.env (used by T3 background services & factory-sandbox.sh helpers)
 SERVICE_ENV="$HOME/.t3/service.env"
@@ -354,6 +356,7 @@ cmd_up() {
   local abs_factory
   abs_factory="$(resolve_abs_dir "$FACTORY_ROOT")"
   [ -f "$abs_factory/runtimes/t3/gungnir-factory.ts" ] || die "Factory root missing runtimes/t3/gungnir-factory.ts: $abs_factory"
+  [ -f "$abs_factory/runtimes/t3/gungnir-lite.ts" ] || die "Factory root missing runtimes/t3/gungnir-lite.ts: $abs_factory"
 
   if [ "$WORKSPACE_MODE" = "mountless" ] && [ "${#EXTRA_MOUNTS[@]}" -gt 0 ]; then
     die "--mountless cannot be combined with --ro-mount/--rw-mount (sbx create requires a primary host workspace before extra mounts)."
@@ -426,7 +429,7 @@ Gungnir Factory is ready on shared Docker Sandbox '${NAME}'!
   Shared sandbox:      ${NAME} (SSH host: ${NAME}.sbx)
   Factory path (:ro):  ${FACTORY_MOUNT_TARGET}
   Target repository:   ${sandbox_repo} (${WORKSPACE_MODE} mode)
-  Workflows dir:       ${FACTORY_MOUNT_TARGET}/runtimes/t3 (with ~/.t3/workflows/gungnir-factory.ts fallback)
+  Workflows dir:       ${FACTORY_MOUNT_TARGET}/runtimes/t3 (with ~/.t3/workflows/gungnir-{factory,lite}.ts fallbacks)
 
 Next steps:
   1. Start the T3 server inside the sandbox by connecting T3 Code Desktop/Web/Phone to SSH host '${NAME}.sbx'
@@ -519,15 +522,18 @@ cmd_status() {
   delegate_to_base status
   if [ "$DRY_RUN" -eq 1 ]; then
     run_cmd "$SBX_BIN" exec "$NAME" -- test -f "${FACTORY_MOUNT_TARGET}/runtimes/t3/gungnir-factory.ts"
+    run_cmd "$SBX_BIN" exec "$NAME" -- test -f "${FACTORY_MOUNT_TARGET}/runtimes/t3/gungnir-lite.ts"
     run_cmd "$SBX_BIN" exec "$NAME" -- t3 workflow list
     return 0
   fi
   echo "--- gungnir factory inside sandbox ---"
-  if "$SBX_BIN" exec "$NAME" -- test -f "${FACTORY_MOUNT_TARGET}/runtimes/t3/gungnir-factory.ts" 2>/dev/null; then
-    echo "Factory workflow present: ${FACTORY_MOUNT_TARGET}/runtimes/t3/gungnir-factory.ts"
-  else
-    echo "warning: ${FACTORY_MOUNT_TARGET}/runtimes/t3/gungnir-factory.ts not found inside '${NAME}'"
-  fi
+  for wf in gungnir-factory.ts gungnir-lite.ts; do
+    if "$SBX_BIN" exec "$NAME" -- test -f "${FACTORY_MOUNT_TARGET}/runtimes/t3/${wf}" 2>/dev/null; then
+      echo "Workflow present: ${FACTORY_MOUNT_TARGET}/runtimes/t3/${wf}"
+    else
+      echo "warning: ${FACTORY_MOUNT_TARGET}/runtimes/t3/${wf} not found inside '${NAME}'"
+    fi
+  done
   if "$SBX_BIN" exec "$NAME" -- t3 workflow list >/dev/null 2>&1; then
     echo "T3 server: running (workflows reachable)"
   else

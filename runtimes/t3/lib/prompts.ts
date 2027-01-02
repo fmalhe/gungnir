@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface LoadedPrompt {
@@ -10,12 +10,22 @@ export interface LoadedPrompt {
 
 export interface FactoryPrompts {
   skill: LoadedPrompt;
+  polishSkill?: LoadedPrompt;
   implementer: LoadedPrompt;
   implementStage: LoadedPrompt;
+  polishStage?: LoadedPrompt;
   reviewStage: LoadedPrompt;
   riskAssessor: LoadedPrompt;
   riskStage: LoadedPrompt;
   reviewers: Record<string, LoadedPrompt>;
+}
+
+export interface LitePrompts {
+  skill: LoadedPrompt;
+  polishSkill: LoadedPrompt;
+  implementer: LoadedPrompt;
+  implementStage: LoadedPrompt;
+  polishStage: LoadedPrompt;
 }
 
 export function splitFrontmatter(text: string): { frontmatter: string; body: string } {
@@ -61,7 +71,17 @@ export function listWorkers(factoryRoot: string): string[] {
     .sort();
 }
 
-export function loadFactoryPrompts(factoryRoot: string): FactoryPrompts {
+export function loadLitePrompts(factoryRoot: string): LitePrompts {
+  return {
+    skill: loadSkill(factoryRoot, "repo-build"),
+    polishSkill: loadSkill(factoryRoot, "repo-polish"),
+    implementer: loadWorkerPrompt(factoryRoot, "implementer"),
+    implementStage: loadStagePrompt(factoryRoot, "implement"),
+    polishStage: loadStagePrompt(factoryRoot, "polish"),
+  };
+}
+
+export function loadFactoryPrompts(factoryRoot: string, requirePolish = false): FactoryPrompts {
   const reviewers: Record<string, LoadedPrompt> = {};
   for (const role of [
     "reviewer-correctness",
@@ -71,10 +91,21 @@ export function loadFactoryPrompts(factoryRoot: string): FactoryPrompts {
   ]) {
     reviewers[role] = loadWorkerPrompt(factoryRoot, role);
   }
+  const polishSkillPath = join(factoryRoot, "skills", "repo-polish", "SKILL.md");
+  const polishStagePath = join(factoryRoot, "stages", "polish.md");
+  const hasPolishSkill = existsSync(polishSkillPath);
+  const hasPolishStage = existsSync(polishStagePath);
+  if (requirePolish && (!hasPolishSkill || !hasPolishStage)) {
+    throw new Error(
+      `Deferred polish requires skills/repo-polish/SKILL.md and stages/polish.md under ${factoryRoot}.`,
+    );
+  }
   return {
     skill: loadSkill(factoryRoot),
+    ...(hasPolishSkill ? { polishSkill: loadSkill(factoryRoot, "repo-polish") } : {}),
     implementer: loadWorkerPrompt(factoryRoot, "implementer"),
     implementStage: loadStagePrompt(factoryRoot, "implement"),
+    ...(hasPolishStage ? { polishStage: loadStagePrompt(factoryRoot, "polish") } : {}),
     reviewStage: loadStagePrompt(factoryRoot, "review"),
     riskAssessor: loadWorkerPrompt(factoryRoot, "risk-assessor"),
     riskStage: loadStagePrompt(factoryRoot, "risk"),

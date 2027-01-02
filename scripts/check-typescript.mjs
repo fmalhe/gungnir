@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Syntax-check Gungnir TypeScript with Node's type stripper and load-test every
- * helper module plus runtimes/t3/gungnir-factory.ts (with lightweight T3 stubs).
+ * helper module plus runtimes/t3/gungnir-factory.ts and runtimes/t3/gungnir-lite.ts
+ * (with lightweight T3 stubs).
  */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -50,6 +51,8 @@ const helpers = [
   "runtimes/t3/lib/config.ts",
   "runtimes/t3/lib/git.ts",
   "runtimes/t3/lib/build.ts",
+  "runtimes/t3/lib/polish.ts",
+  "runtimes/t3/lib/polish-loop.ts",
 ];
 
 for (const file of helpers) {
@@ -61,9 +64,9 @@ for (const file of helpers) {
   }
 }
 
-// Load-test runtimes/t3/gungnir-factory.ts with lightweight T3 ambient stubs so broken
+// Load-test T3 workflow entrypoints with lightweight T3 ambient stubs so broken
 // relative imports or top-level initialization errors fail CI immediately.
-let registeredWorkflow = "";
+const registeredWorkflows = new Set();
 globalThis.Schema = {
   String: {},
   Number: {},
@@ -86,7 +89,7 @@ globalThis.Option = {
 };
 globalThis.T3 = {
   workflow: (name) => {
-    registeredWorkflow = name;
+    registeredWorkflows.add(name);
   },
   step: () => {},
   agent: () => {},
@@ -99,19 +102,24 @@ globalThis.T3 = {
   },
 };
 
-try {
-  await import(pathToFileURL(join(process.cwd(), "runtimes/t3/gungnir-factory.ts")).href);
-  if (registeredWorkflow !== "gungnir-factory") {
+for (const [file, expectedName] of [
+  ["runtimes/t3/gungnir-factory.ts", "gungnir-factory"],
+  ["runtimes/t3/gungnir-lite.ts", "gungnir-lite"],
+]) {
+  try {
+    await import(pathToFileURL(join(process.cwd(), file)).href);
+    if (!registeredWorkflows.has(expectedName)) {
+      failed += 1;
+      console.error(`WORKFLOW ${file} did not register '${expectedName}'`);
+    }
+  } catch (error) {
     failed += 1;
-    console.error(`WORKFLOW runtimes/t3/gungnir-factory.ts did not register 'gungnir-factory'`);
+    console.error(`IMPORT ${file}: ${error instanceof Error ? error.message : error}`);
   }
-} catch (error) {
-  failed += 1;
-  console.error(`IMPORT runtimes/t3/gungnir-factory.ts: ${error instanceof Error ? error.message : error}`);
 }
 
 if (failed) {
   console.error(`${failed} TypeScript check(s) failed`);
   process.exit(1);
 }
-console.log(`Checked ${files.length} TypeScript files (including gungnir-factory.ts module load).`);
+console.log(`Checked ${files.length} TypeScript files (including gungnir-factory.ts and gungnir-lite.ts module loads).`);

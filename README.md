@@ -45,13 +45,15 @@ factory.yaml                              OFS v0.2.0 manifest and blueprint
 stages/                                   Stage prompts referenced by the blueprint
 workers/*/worker.md                       Foreman, implementer, four reviewers, risk assessor
 skills/repo-build/SKILL.md                Build/test commands (this repo, Rust, Java)
+skills/repo-polish/SKILL.md               Deferred lint, OpenRewrite, and repo best-practices skill
 automations/                              Intake on the factory label; weekday review digest
 scorers/                                  Post-run rubrics (risk accuracy, scope adherence)
 runners/linux-standard.yaml               Linux sandbox image & toolchain setup
 hooks/cursor/                             Pre-shell guardrail hook (reads protected-paths.txt)
 forges/                                   GitHub and GitLab adapters used by the T3 runtime
 sandbox/                                  Standalone Docker Sandbox + T3 Code setup (no factory required)
-runtimes/t3/gungnir-factory.ts            Durable T3 workflow (delivery-through-merge)
+runtimes/t3/gungnir-factory.ts            Durable T3 workflow (delivery-through-merge, opt-in deferred polish)
+runtimes/t3/gungnir-lite.ts               Lightweight T3 workflow (fast implement -> 2-3 pass deferred polish)
 runtimes/t3/sandbox/factory-sandbox.sh    Shared Docker Sandbox wrapper for the whole factory
 .github/CODEOWNERS                        Code Owners mirroring scripts/protected-paths.txt
 .github/workflows/factory-ci.yml          GitHub CI checks (PR & main)
@@ -128,7 +130,7 @@ t3 workflow start gungnir-factory \
 
 </details>
 
-Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`, `sandbox` (shared sandbox name for host-orchestrated `sbx exec` builds — requires a `--direct` bind-mounted sandbox), `environment` (optional T3 linked environment ID), and `implementerRuntimeMode` (defaults to `"full-access"` only when running inside a sandbox or targeting a linked `environment`, and `"auto-accept-edits"` on bare host). Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER` and `GUNGNIR_PROVIDER_REVIEWER_SECURITY` (using T3 provider instance IDs such as `claudeAgent` or `codex`; `GUNGNIR_PROVIDER` defaults to `claudeAgent`).
+Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `deferredPolish` (default `false`, runs fast unit tests during implementation and a bounded 2-3 pass OpenRewrite/lint/best-practices loop before reviewers), `maxPolishPasses` (1-5, default `3`), `models`, `sandbox` (shared sandbox name for host-orchestrated `sbx exec` builds — requires a `--direct` bind-mounted sandbox), `environment` (optional T3 linked environment ID), and `implementerRuntimeMode` (defaults to `"full-access"` only when running inside a sandbox or targeting a linked `environment`, and `"auto-accept-edits"` on bare host). Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER`, `GUNGNIR_MODEL_POLISHER`, and `GUNGNIR_PROVIDER_REVIEWER_SECURITY` (using T3 provider instance IDs such as `claudeAgent` or `codex`; `GUNGNIR_PROVIDER` defaults to `claudeAgent`). For a simpler workflow without the 4-reviewer ceremony (prompt, issue, or polish-only modes), see [`gungnir-lite`](runtimes/t3/README.md#quickstart-gungnir-lite-fast-implement---deferred-polish-loop).
 
 The workflow creates an isolated git worktree per issue (attached to the registered T3 project via `existing_worktree` and tracked in `T3.store` for restart-safe cleanup), reuses one implementer thread across fixes (hard caps: **3 build failures**, **10 review passes**), runs a secret-stripped deterministic build from the trusted `SKILL.md`, runs four fresh reviewers and a risk assessor against detached-HEAD worktrees with mutation checks, posts a verification summary to the PR/MR, and re-verifies head SHA, issue edits, CI status, and approval labels right before a SHA-pinned merge. If strict branch protection still requires a forge-side human approval, T3 returns `{ outcome: "awaiting-forge-approval" }` cleanly.
 

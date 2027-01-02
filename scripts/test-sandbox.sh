@@ -324,20 +324,30 @@ pass "standalone rejects invalid mounts, non-git clone, unauth github, and inval
 : > "$mock_log"
 
 GUNGNIR_MODEL_IMPLEMENTER="claude-sonnet-4-6" \
+  GUNGNIR_DEFERRED_POLISH="true" \
+  GUNGNIR_MAX_POLISH_PASSES="2" \
+  GUNGNIR_POLISH_FIX_CMD="none" \
   "$root/runtimes/t3/sandbox/factory-sandbox.sh" up \
   --name gungnir-shared \
   --repo "$target_repo" \
   --env "GUNGNIR_MODEL_IMPLEMENTER=claude-opus-4-6" \
   --no-install-deps >/dev/null
 
-# Verify single shared sandbox created with read-only /opt/gungnir mount, T3CODE_WORKFLOWS, and CLI --env after host env
-grep -q "^sbx create --name gungnir-shared --clone --kit docker.io/sbx/t3code:latest .*--env T3CODE_WORKFLOWS=/opt/gungnir/runtimes/t3 .*--env GUNGNIR_FACTORY_ROOT=/opt/gungnir .*--env GUNGNIR_SANDBOX=1 .*--env GUNGNIR_SANDBOX_NAME=gungnir-shared .*--env GUNGNIR_MODEL_IMPLEMENTER=claude-sonnet-4-6 --env GUNGNIR_MODEL_IMPLEMENTER=claude-opus-4-6 claude $target_repo $root:/opt/gungnir:ro$" "$mock_log" \
+# Verify single shared sandbox created with read-only /opt/gungnir mount, T3CODE_WORKFLOWS, forwarded polish vars, and CLI --env after host env
+grep -q "^sbx create --name gungnir-shared --clone --kit docker.io/sbx/t3code:latest .*--env T3CODE_WORKFLOWS=/opt/gungnir/runtimes/t3 .*--env GUNGNIR_FACTORY_ROOT=/opt/gungnir .*--env GUNGNIR_SANDBOX=1 .*--env GUNGNIR_SANDBOX_NAME=gungnir-shared .*--env GUNGNIR_MODEL_IMPLEMENTER=claude-sonnet-4-6 .*--env GUNGNIR_MODEL_IMPLEMENTER=claude-opus-4-6 claude $target_repo $root:/opt/gungnir:ro$" "$mock_log" \
   || fail "factory-sandbox create command mismatch:\n$(cat "$mock_log")"
+grep -q -- "--env GUNGNIR_DEFERRED_POLISH=true" "$mock_log" || fail "missing forwarded GUNGNIR_DEFERRED_POLISH"
+grep -q -- "--env GUNGNIR_MAX_POLISH_PASSES=2" "$mock_log" || fail "missing forwarded GUNGNIR_MAX_POLISH_PASSES"
+grep -q -- "--env GUNGNIR_POLISH_FIX_CMD=none" "$mock_log" || fail "missing forwarded GUNGNIR_POLISH_FIX_CMD"
 
-# Verify workflow loader (0444) & service.env installed in sandbox home
-[ -f "$mock_home/gungnir-shared/.t3/workflows/gungnir-factory.ts" ] || fail "missing workflow loader in sandbox"
-grep -q 'import "/opt/gungnir/runtimes/t3/gungnir-factory.ts";' "$mock_home/gungnir-shared/.t3/workflows/gungnir-factory.ts" \
-  || fail "workflow loader missing /opt/gungnir import"
+# Verify workflow loaders (0444) & service.env installed in sandbox home
+for wf in gungnir-factory.ts gungnir-lite.ts; do
+  loader="$mock_home/gungnir-shared/.t3/workflows/$wf"
+  [ -f "$loader" ] || fail "missing workflow loader $wf in sandbox"
+  [ ! -w "$loader" ] || fail "workflow loader $wf should be read-only (0444)"
+  grep -q "import \"/opt/gungnir/runtimes/t3/$wf\";" "$loader" \
+    || fail "workflow loader $wf missing /opt/gungnir import"
+done
 grep -q '^T3CODE_WORKFLOWS=/opt/gungnir/runtimes/t3$' "$mock_home/gungnir-shared/.t3/service.env" || fail "service.env missing T3CODE_WORKFLOWS"
 grep -q '^GUNGNIR_FACTORY_ROOT=/opt/gungnir$' "$mock_home/gungnir-shared/.t3/service.env" || fail "service.env missing GUNGNIR_FACTORY_ROOT"
 grep -q '^GUNGNIR_SANDBOX=1$' "$mock_home/gungnir-shared/.t3/service.env" || fail "service.env missing GUNGNIR_SANDBOX"
