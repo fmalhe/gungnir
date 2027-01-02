@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { run } from "../../../forges/exec.ts";
+import { redactSensitive, run } from "../../../forges/exec.ts";
 import { splitFrontmatter } from "./prompts.ts";
 import { runInSandbox } from "./sandbox.ts";
 
@@ -37,7 +37,7 @@ export function sanitizedBuildEnv(baseEnv: NodeJS.ProcessEnv = process.env): Nod
   return out;
 }
 
-function readTrustedSkill(factoryRoot: string, baseRef?: string): string {
+export function readTrustedSkill(factoryRoot: string, baseRef?: string): string {
   const root = resolve(factoryRoot);
   if (baseRef) {
     const fromBase = run("git", ["show", `${baseRef}:skills/repo-build/SKILL.md`], {
@@ -112,15 +112,12 @@ export function sanitizedInSandboxScript(script: string): string {
   ].join("\n");
 }
 
-export function runRepoBuild(
-  factoryRoot: string,
+export function runRepoScript(
+  script: string,
   worktree: string,
-  baseRef?: string,
   options: RepoBuildOptions = {},
 ): BuildResult {
   const env = options.env ?? process.env;
-  const skillText = readTrustedSkill(factoryRoot, baseRef);
-  const script = selectBuildScript(skillText, worktree, env);
   const result = options.sandboxName
     ? runInSandbox(
         options.sandboxName,
@@ -146,9 +143,21 @@ export function runRepoBuild(
   return {
     command: display,
     status: result.status,
-    output: `$ ${display}\n${result.stdout}${result.stderr}`.trim(),
+    output: redactSensitive(`$ ${display}\n${result.stdout}${result.stderr}`.trim()),
     passed: result.status === 0,
   };
+}
+
+export function runRepoBuild(
+  factoryRoot: string,
+  worktree: string,
+  baseRef?: string,
+  options: RepoBuildOptions = {},
+): BuildResult {
+  const env = options.env ?? process.env;
+  const skillText = readTrustedSkill(factoryRoot, baseRef);
+  const script = selectBuildScript(skillText, worktree, env);
+  return runRepoScript(script, worktree, options);
 }
 
 export function loadProtectedPaths(factoryRoot: string = DEFAULT_FACTORY_ROOT): string[] {

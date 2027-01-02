@@ -14,7 +14,6 @@ import { composeBrief, loadFactoryPrompts, type FactoryPrompts } from "./lib/pro
 import {
   changedFiles,
   createDetachedReviewWorktree,
-  currentBranch,
   diffAgainst,
   diffStats,
   ensureWorktree,
@@ -25,6 +24,14 @@ import {
   removeWorktreeAtPath,
 } from "./lib/git.ts";
 import { runRepoBuild, touchesProtectedPaths } from "./lib/build.ts";
+import {
+  DEFAULT_MAX_POLISH_PASSES,
+  detectRepoCommands,
+  runPolishCommand,
+  verifyImplementerGit,
+  type RepoCommands,
+} from "./lib/polish.ts";
+import { runDeferredPolishLoop } from "./lib/polish-loop.ts";
 import { getForge } from "../../forges/index.ts";
 
 const { workflow, step, agent, ask, stop, title, store } = T3;
@@ -53,6 +60,9 @@ const Payload = Schema.Struct({
   sandbox: Schema.optional(Schema.String),
   environment: Schema.optional(Schema.String),
   implementerRuntimeMode: Schema.optional(RuntimeModeSchema),
+  deferredPolish: Schema.optional(Schema.Boolean),
+  maxPolishPasses: Schema.optional(Schema.Number),
+  auditConventions: Schema.optional(Schema.Boolean),
 });
 
 const ConfigSchema = Schema.Struct({
@@ -69,6 +79,13 @@ const ConfigSchema = Schema.Struct({
   sandboxName: Schema.optional(Schema.String),
   environment: Schema.optional(Schema.String),
   implementerRuntimeMode: Schema.optional(RuntimeModeSchema),
+  deferredPolish: Schema.optional(Schema.Boolean),
+  maxPolishPasses: Schema.optional(Schema.Number),
+  auditConventions: Schema.optional(Schema.Boolean),
+  buildCommand: Schema.optional(Schema.String),
+  fastBuildCommand: Schema.optional(Schema.String),
+  polishFixCommand: Schema.optional(Schema.String),
+  polishVerifyCommand: Schema.optional(Schema.String),
 });
 
 const PromptSchema = Schema.Struct({
@@ -80,8 +97,10 @@ const PromptSchema = Schema.Struct({
 
 const PromptsSchema = Schema.Struct({
   skill: PromptSchema,
+  polishSkill: Schema.optional(PromptSchema),
   implementer: PromptSchema,
   implementStage: PromptSchema,
+  polishStage: Schema.optional(PromptSchema),
   reviewStage: PromptSchema,
   riskAssessor: PromptSchema,
   riskStage: PromptSchema,
@@ -107,6 +126,13 @@ const ImplementSchema = Schema.Struct({
   branch: Schema.String,
   commit: Schema.String,
   summary: Schema.String,
+});
+
+const CommandsSchema = Schema.Struct({
+  stack: Schema.Literals(["maven", "gradle", "rust", "gungnir", "custom"]),
+  fastBuild: Schema.String,
+  polishFix: Schema.optional(Schema.String),
+  polishVerify: Schema.String,
 });
 
 const BuildSchema = Schema.Struct({
@@ -255,6 +281,15 @@ workflow(
           sandboxName: resolved.sandboxName,
           environment: resolved.environment,
           implementerRuntimeMode: resolved.implementerRuntimeMode,
+          deferredPolish: resolved.deferredPolish,
+          maxPolishPasses: resolved.maxPolishPasses,
+          auditConventions: resolved.auditConventions,
+          ...(resolved.buildCommand ? { buildCommand: resolved.buildCommand } : {}),
+          ...(resolved.fastBuildCommand ? { fastBuildCommand: resolved.fastBuildCommand } : {}),
+          ...(resolved.polishFixCommand ? { polishFixCommand: resolved.polishFixCommand } : {}),
+          ...(resolved.polishVerifyCommand
+            ? { polishVerifyCommand: resolved.polishVerifyCommand }
+            : {}),
         };
       }),
     );
@@ -272,12 +307,19 @@ workflow(
       sandboxName: stored.sandboxName ?? "",
       environment: stored.environment ?? "",
       implementerRuntimeMode: stored.implementerRuntimeMode ?? "auto-accept-edits",
+      deferredPolish: stored.deferredPolish ?? false,
+      maxPolishPasses: stored.maxPolishPasses ?? DEFAULT_MAX_POLISH_PASSES,
+      auditConventions: stored.auditConventions ?? true,
+      buildCommand: stored.buildCommand,
+      fastBuildCommand: stored.fastBuildCommand,
+      polishFixCommand: stored.polishFixCommand,
+      polishVerifyCommand: stored.polishVerifyCommand,
     };
 
     const prompts = (yield* step(
       "prompts",
       { returns: PromptsSchema },
-      Effect.sync(() => loadFactoryPrompts(config.factoryRoot)),
+      Effect.sync(() => loadFactoryPrompts(config.factoryRoot, config.deferredPolish)),
     )) as FactoryPrompts;
 
     yield* title(`Gungnir #${payload.issue}`);
@@ -305,9 +347,48 @@ workflow(
       }),
     );
 
+    const buildExecOptions =
+      config.sandboxMode === "sbx-exec" ? { sandboxName: config.sandboxName } : undefined;
+
+    let polishCommands: RepoCommands | undefined;
+    if (config.deferredPolish) {
+      const detected = yield* step(
+        "polish-commands",
+        { returns: CommandsSchema },
+        Effect.sync(() => {
+          const cmds = detectRepoCommands(
+            worktree.path,
+            config.factoryRoot,
+            worktree.baseRef,
+            {},
+            {
+              buildCommand: config.buildCommand,
+              fastBuildCommand: config.fastBuildCommand,
+              polishFixCommand: config.polishFixCommand,
+              polishVerifyCommand: config.polishVerifyCommand,
+            },
+          );
+          return {
+            stack: cmds.stack,
+            fastBuild: cmds.fastBuild,
+            ...(cmds.polishFix ? { polishFix: cmds.polishFix } : {}),
+            polishVerify: cmds.polishVerify,
+          };
+        }),
+      );
+      polishCommands = {
+        stack: detected.stack,
+        fastBuild: detected.fastBuild,
+        polishFix: detected.polishFix ?? null,
+        polishVerify: detected.polishVerify,
+      };
+    }
+
     let attempt = 0;
     let buildFailCount = 0;
     let reviewPass = 0;
+    let conventionsAudited = false;
+    let lastErrorFromPolish = false;
     let implementerThread: AgentThread | undefined;
     let lastBuild = { command: "", status: 1, output: "", passed: false };
     let lastBuildError = "";
@@ -332,6 +413,11 @@ workflow(
         issue.body,
         `Work in this worktree only: ${worktree.path}`,
         `Branch: ${worktree.branch}. Base: ${worktree.baseRef}.`,
+        ...(polishCommands && !lastErrorFromPolish
+          ? [
+              `Deferred polish mode is enabled. During this step, focus on behavior and fast unit tests (${polishCommands.fastBuild}) — do not spend time running Checkstyle, OpenRewrite, or full verification rules yet.`,
+            ]
+          : []),
         feedback,
         "Commit cleanly on the issue branch. Do not push or open/update a PR/MR yourself; return your change summary in t3_submit_output and the runtime will push and open/update the change request. Do not push to main. Do not merge.",
         "Call t3_submit_output with branch, commit, and summary.",
@@ -378,37 +464,13 @@ workflow(
             commit: Schema.String,
           }),
         },
-        Effect.sync(() => {
-          const branch = currentBranch(worktree.path);
-          if (branch !== worktree.branch) {
-            return {
-              ok: false,
-              reason: `Expected branch ${worktree.branch}, found ${branch || "(detached HEAD)"}`,
-              commit: "",
-            };
-          }
-          if (!isWorkingTreeClean(worktree.path)) {
-            return {
-              ok: false,
-              reason: "Working tree has uncommitted changes; commit or discard all files before build.",
-              commit: "",
-            };
-          }
-          const files = changedFiles(worktree.path, worktree.baseRef);
-          if (files.length === 0) {
-            return {
-              ok: false,
-              reason: `No committed changes found relative to ${worktree.baseRef}.`,
-              commit: "",
-            };
-          }
-          return { ok: true, reason: "", commit: headSha(worktree.path) };
-        }),
+        Effect.sync(() => verifyImplementerGit(worktree.path, worktree.branch, worktree.baseRef)),
       );
 
       if (!gitCheck.ok) {
         buildFailCount += 1;
         lastBuildError = gitCheck.reason;
+        lastErrorFromPolish = false;
         continue;
       }
 
@@ -416,29 +478,70 @@ workflow(
         `build-${attempt}`,
         { returns: BuildSchema },
         Effect.sync(() =>
-          runRepoBuild(
-            config.factoryRoot,
-            worktree.path,
-            worktree.baseRef,
-            config.sandboxMode === "sbx-exec" ? { sandboxName: config.sandboxName } : undefined,
-          ),
+          polishCommands
+            ? runPolishCommand(polishCommands.fastBuild, worktree.path, buildExecOptions)
+            : runRepoBuild(
+                config.factoryRoot,
+                worktree.path,
+                worktree.baseRef,
+                buildExecOptions,
+              ),
         ),
       );
 
       if (!lastBuild.passed) {
         buildFailCount += 1;
         lastBuildError = lastBuild.output;
+        lastErrorFromPolish = false;
         continue;
       }
 
-      // Build passed: clear build error so it never leaks into reviewer prompts.
+      if (polishCommands) {
+        const polisherModel =
+          agentModel(config, "polisher") ?? agentModel(config, "implementer");
+        const polishResult = yield* runDeferredPolishLoop(
+          { step, agent, Effect, Schema },
+          {
+            stepPrefix: `polish-${attempt}`,
+            repoPath: config.repoPath,
+            target: { ...worktree, isWorktree: true },
+            commands: polishCommands,
+            maxPolishPasses: config.maxPolishPasses,
+            auditConventions: config.auditConventions,
+            initialConventionsAudited: conventionsAudited,
+            taskTitle: `#${issue.number} ${issue.title}`,
+            taskSummary: `Issue #${issue.number}: ${issue.title}\n${issue.body}`,
+            prompts: {
+              implementer: prompts.implementer,
+              polishSkill: prompts.polishSkill ?? prompts.skill,
+              polishStage: prompts.polishStage ?? prompts.implementStage,
+            },
+            runtimeMode: config.implementerRuntimeMode,
+            model: polisherModel,
+            environment: config.environment || undefined,
+            buildExecOptions,
+          },
+        );
+        conventionsAudited = polishResult.conventionsAudited;
+        lastBuild = polishResult.lastBuild;
+
+        if (!polishResult.passed) {
+          buildFailCount += 1;
+          lastBuildError = `Deferred polish did not converge after ${polishResult.passes} pass(es):\n${polishResult.failureReason}`;
+          lastErrorFromPolish = true;
+          continue;
+        }
+      }
+
+      // Build (and optional deferred polish) passed: clear build error so it never leaks into reviewer prompts.
       lastBuildError = "";
+      lastErrorFromPolish = false;
 
       const pushedSha = yield* step(
         `push-${attempt}`,
         { returns: Schema.String },
         Effect.sync(() => {
-          pushBranch(worktree.path, worktree.branch);
+          pushBranch(worktree.path, worktree.branch, config.baseBranch);
           return headSha(worktree.path);
         }),
       );
