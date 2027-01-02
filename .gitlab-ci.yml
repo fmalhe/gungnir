@@ -27,7 +27,7 @@ checks:
   stage: checks
   script:
     - |
-      for f in scripts/*.sh scripts/github/*.sh scripts/gitlab/*.sh hooks/cursor/*.sh forges/*.sh; do
+      for f in scripts/*.sh scripts/github/*.sh scripts/gitlab/*.sh hooks/cursor/*.sh forges/*.sh sandbox/*.sh runtimes/t3/sandbox/*.sh; do
         bash -n "$f"
       done
     - |
@@ -52,6 +52,7 @@ checks:
       PY
     - python3 scripts/validate-factory.py . --schemas schemas/open-factory-spec
     - bash scripts/test-guardrails.sh
+    - bash scripts/test-sandbox.sh
     - node scripts/check-typescript.mjs
     - node --test scripts/test-runtime.mjs
     # Replace or extend this line with the build and test commands of your repository,

@@ -1,6 +1,16 @@
-import { resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { detectForge, detectRepo } from "../../../forges/index.ts";
 import type { ForgeKind } from "../../../forges/types.ts";
+import {
+  parseRuntimeMode,
+  resolveSandboxExecution,
+  type ImplementerRuntimeMode,
+  type SandboxMode,
+} from "./sandbox.ts";
+
+const DEFAULT_FACTORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 export interface RoleModel {
   instanceId?: string;
@@ -17,6 +27,10 @@ export interface FactoryConfig {
   defaultProvider: string;
   defaultModel: string;
   models: Record<string, RoleModel>;
+  sandboxMode: SandboxMode;
+  sandboxName: string;
+  environment: string;
+  implementerRuntimeMode: ImplementerRuntimeMode;
 }
 
 export interface FactoryPayload {
@@ -28,6 +42,9 @@ export interface FactoryPayload {
   baseBranch?: string;
   autoMergeLowRisk?: boolean;
   models?: Record<string, RoleModel>;
+  sandbox?: string;
+  environment?: string;
+  implementerRuntimeMode?: ImplementerRuntimeMode;
 }
 
 const ROLES = [
@@ -49,18 +66,46 @@ function envModel(role: string, env: NodeJS.ProcessEnv): RoleModel {
   return out;
 }
 
+export function resolveFactoryRoot(
+  payloadFactoryRoot: string | undefined,
+  repoPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  pathExists: (path: string) => boolean = existsSync,
+): string {
+  if (payloadFactoryRoot) return resolve(payloadFactoryRoot);
+  if (env.GUNGNIR_FACTORY_ROOT) return resolve(env.GUNGNIR_FACTORY_ROOT);
+  const absRepo = resolve(repoPath);
+  if (pathExists(join(absRepo, "factory.yaml")) && pathExists(join(absRepo, "workers"))) {
+    return absRepo;
+  }
+  return DEFAULT_FACTORY_ROOT;
+}
+
 export function resolveConfig(
   payload: FactoryPayload,
   env: NodeJS.ProcessEnv = process.env,
+  pathExists: (path: string) => boolean = existsSync,
 ): FactoryConfig {
   const repoPath = resolve(payload.repoPath || env.GUNGNIR_REPO_PATH || process.cwd());
-  const factoryRoot = resolve(payload.factoryRoot || env.GUNGNIR_FACTORY_ROOT || repoPath);
+  const factoryRoot = resolveFactoryRoot(payload.factoryRoot, repoPath, env, pathExists);
   const forge = payload.forge || detectForge(repoPath);
   const repo = payload.repo || detectRepo(repoPath);
   const models: Record<string, RoleModel> = {};
   for (const role of ROLES) {
     models[role] = { ...envModel(role, env), ...(payload.models?.[role] ?? {}) };
   }
+  const sandbox = resolveSandboxExecution(
+    { sandbox: payload.sandbox, environment: payload.environment },
+    env,
+    pathExists,
+  );
+  const rawRuntimeMode =
+    payload.implementerRuntimeMode ||
+    env.GUNGNIR_IMPLEMENTER_RUNTIME_MODE ||
+    (sandbox.mode === "in-sandbox" || Boolean(sandbox.environment)
+      ? "full-access"
+      : "auto-accept-edits");
+
   return {
     factoryRoot,
     repoPath,
@@ -72,6 +117,10 @@ export function resolveConfig(
     defaultProvider: env.GUNGNIR_PROVIDER || "claudeAgent",
     defaultModel: env.GUNGNIR_MODEL || "claude-sonnet-4-6",
     models,
+    sandboxMode: sandbox.mode,
+    sandboxName: sandbox.sandboxName,
+    environment: sandbox.environment,
+    implementerRuntimeMode: parseRuntimeMode(rawRuntimeMode),
   };
 }
 

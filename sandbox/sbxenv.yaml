@@ -1,0 +1,53 @@
+# Standalone Docker Sandboxes environment file for T3 Code.
+# Completely independent of Gungnir / factory workflows.
+#
+# Recommended: copy this file beside your project directory (outside the writable
+# workspace mount) and run:
+#   sbx setup ssh
+#   sbx env create /path/to/sbxenv.yaml --env-arg workspace=/path/to/repo --env-arg name=my-sandbox
+#   sbx run -d --name my-sandbox
+#
+# Then connect T3 Code Desktop/Web to SSH host: <name>.sbx
+schemaVersion: "1"
+name: ${{ env.args.name }}
+agent: ${{ env.args.agent }}
+
+args:
+  name:
+    default: t3-sandbox
+    description: Sandbox name (reachable over SSH as <name>.sbx)
+  agent:
+    default: claude
+    description: Built-in coding agent workload inside the sandbox
+    enum:
+      - claude
+      - codex
+      - opencode
+      - shell
+  workspace:
+    required: true
+    description: Host project directory to clone or mount into the sandbox
+  clone:
+    default: "true"
+    description: Use an isolated Git clone inside the sandbox instead of direct host writes
+    enum:
+      - "true"
+      - "false"
+  cpus:
+    default: "0"
+    description: Number of CPUs (0 uses the host default)
+    pattern: "^[0-9]+$"
+  memory:
+    default: 8g
+    description: Memory limit for the sandbox microVM
+
+kits:
+  - docker.io/sbx/t3code:latest
+
+workspace:
+  path: ${{ env.args.workspace }}
+  clone: ${{ env.args.clone }}
+
+sandboxOptions:
+  cpus: ${{ env.args.cpus }}
+  memory: ${{ env.args.memory }}

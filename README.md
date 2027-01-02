@@ -50,7 +50,9 @@ scorers/                                  Post-run rubrics (risk accuracy, scope
 runners/linux-standard.yaml               Linux sandbox image & toolchain setup
 hooks/cursor/                             Pre-shell guardrail hook (reads protected-paths.txt)
 forges/                                   GitHub and GitLab adapters used by the T3 runtime
-runtimes/t3/gungnir-factory.ts            Durable T3 workflow (delivery-through-merge v0.1)
+sandbox/                                  Standalone Docker Sandbox + T3 Code setup (no factory required)
+runtimes/t3/gungnir-factory.ts            Durable T3 workflow (delivery-through-merge)
+runtimes/t3/sandbox/factory-sandbox.sh    Shared Docker Sandbox wrapper for the whole factory
 .github/CODEOWNERS                        Code Owners mirroring scripts/protected-paths.txt
 .github/workflows/factory-ci.yml          GitHub CI checks (PR & main)
 .github/workflows/factory-change-approval.yml  Tamper-resistant pull_request_target approval gate
@@ -62,27 +64,61 @@ scripts/gitlab/setup-branch-protection.sh Strict, low-risk-automerge & explicit 
 scripts/validate-factory.py               Validates against the OFS v0.2.0 schemas
 scripts/check-typescript.mjs              Node >= 22.18 TS syntax + module load check
 scripts/test-guardrails.sh                Protected-path, CODEOWNERS & hook adversarial tests
+scripts/test-sandbox.sh                   Standalone & factory Docker Sandbox CLI tests
 scripts/test-runtime.mjs                  Node unit tests for forges & T3 runtime helpers
 schemas/open-factory-spec/                Vendored OFS v0.2.0 JSON Schemas
 ```
 
-## Quickstart: T3 Code workflows (v0.1)
+## Quickstart: Standalone Docker Sandbox + T3 Code (no factory required)
 
-This is the recommended local runtime. Workflows are a Labs feature in T3 Code.
+Want an isolated [Docker Sandbox](https://docs.docker.com/sandboxes-cli/) microVM wired to [T3 Code](https://github.com/pingdotgg/t3code) **without** using Gungnir's factory workflow? Use the self-contained [`sandbox/`](sandbox/README.md) module on any repository:
 
-> **Scope & Security Boundary (v0.1):** T3 v0.1 implements the **delivery-through-merge** pipeline on human-triaged, `factory`-labeled issues (`triage` and `spec` stages run in OFS today and are deferred to T3 v0.2). T3 v0.1 executes builds and agent threads on the host without OCI container sandboxing (container sandboxing is deferred to v0.2): run T3 v0.1 only on trusted developer workstations or dedicated runners, never on untrusted external fork PRs.
+```sh
+sandbox/t3-sandbox.sh up --name my-repo --workspace /path/to/my-repo
+```
 
-1. Copy this Factory into the repository the factory should work on, or keep it here and point `repoPath` at the target repo.
+This configures `sbx setup ssh`, uses `--clone` mode by default so your host working tree stays untouched, installs `docker.io/sbx/t3code:latest`, configures host-proxied GitHub auth if `gh` is logged in, and starts the sandbox detached. Then in T3 Code: **Settings → Environments → Add environment → SSH → `my-repo.sbx`**. See [sandbox/README.md](sandbox/README.md) for `--agent codex`, `--direct`, `--mountless`, extra read-only mounts, and declarative `sandbox/sbxenv.yaml`.
+
+## Quickstart: Gungnir Factory on a shared Docker Sandbox + T3 Code
+
+The recommended way to run Gungnir locally is inside **one single shared Docker Sandbox** connected to T3 Code over SSH. Every stage of the factory — the durable T3 workflow engine, the persistent implementer, deterministic builds, all four fresh-context reviewers, the risk assessor, and concurrent issue worktrees — shares that one isolated microVM. The microVM isolates your host OS, host Docker daemon, and host working tree (`--clone` mode), and mounts the host Gungnir tree **read-only** at `/opt/gungnir` (in `--clone`/`--direct` modes) so nothing inside the sandbox can mutate your host checkout. Because T3 and the implementer share one UID inside the single sandbox, forge branch protection, `pull_request_target`, `CODEOWNERS`, and human merge gates remain the authoritative enforcement boundary.
+
+1. Prerequisite: install and sign in to [Docker Sandboxes (`sbx` >= 0.37.0)](https://docs.docker.com/sandboxes-cli/install/) and authenticate your forge CLI (`gh auth login` or `glab auth login`) plus your model provider (`sbx secret set anthropic`, `sbx secret set openai`, or OAuth login inside the sandbox).
+2. Provision the shared factory sandbox (builds on top of `sandbox/t3-sandbox.sh`):
+
+```sh
+runtimes/t3/sandbox/factory-sandbox.sh up \
+  --name gungnir-factory \
+  --repo /path/to/repo
+```
+
+3. Start the T3 server inside the shared sandbox by connecting T3 Code Desktop/Web/Phone:
+   - **Settings → Environments → Add environment → SSH** → host **`gungnir-factory.sbx`**
+   - Open the project at `/path/to/repo` on `gungnir-factory.sbx` to watch live threads, follow Workflows, and answer merge approval prompts.
+   - *(Headless alternative without T3 Desktop: run `runtimes/t3/sandbox/factory-sandbox.sh serve --name gungnir-factory` in a terminal.)*
+4. Label a triaged issue `factory` and start a run from T3 Code's Workflows UI or from your host CLI:
+
+```sh
+runtimes/t3/sandbox/factory-sandbox.sh run-issue 12 \
+  --name gungnir-factory \
+  --repo /path/to/repo
+```
+
+<details>
+<summary>Alternative: run T3 workflows directly on the host (no Docker Sandbox)</summary>
+
+> **Host Security Boundary:** Running T3 directly on the host executes builds and agent threads without microVM sandboxing — run bare-host mode only on trusted developer workstations or dedicated runners, never on untrusted external fork PRs.
+
+1. Copy this Factory into the target repository, or keep it here and point `repoPath` at the target repo.
 2. Edit `skills/repo-build/SKILL.md` with that repository's build and test commands (or set `GUNGNIR_BUILD_CMD`).
-3. Enable T3 workflows (`Settings -> Labs -> Workflows`, or `"workflowsEnabled": true` in `~/.t3/userdata/settings.json`), register the target repository as a T3 project with a default model configured (or pass per-role model overrides), and point the server at the runtime folder:
+3. Enable T3 workflows (`Settings -> Labs -> Workflows`, or `"workflowsEnabled": true` in `~/.t3/userdata/settings.json`), register the target repository as a T3 project, and point the server at the runtime folder:
 
 ```sh
 export T3CODE_WORKFLOWS=/path/to/gungnir/runtimes/t3
 t3 project add /path/to/repo
 ```
 
-4. Authenticate the forge CLI (`gh auth login` or `glab auth login`).
-5. Label a triaged issue `factory` and start a run:
+4. Authenticate the forge CLI (`gh auth login` or `glab auth login`), label a triaged issue `factory`, and start a run:
 
 ```sh
 t3 workflow start gungnir-factory \
@@ -90,9 +126,11 @@ t3 workflow start gungnir-factory \
   --key 'issue/12/'
 ```
 
-Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`. Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER` and `GUNGNIR_PROVIDER_REVIEWER_SECURITY` (using T3 provider instance IDs such as `claudeAgent` or `codex`; `GUNGNIR_PROVIDER` defaults to `claudeAgent`).
+</details>
 
-The workflow creates an isolated git worktree per issue (attached to the registered T3 project via `existing_worktree` and tracked in `T3.store` for restart-safe cleanup), reuses one implementer thread across fixes (hard caps: **3 build failures**, **10 review passes**), runs a secret-stripped deterministic build from the trusted base `SKILL.md`, runs four fresh reviewers and a risk assessor against detached-HEAD worktrees with mutation checks, posts a verification summary to the PR/MR, and re-verifies head SHA, issue edits, CI status, and approval labels right before a SHA-pinned merge. If strict branch protection still requires a forge-side human approval, T3 returns `{ outcome: "awaiting-forge-approval" }` cleanly.
+Use `"forge":"gitlab"` for GitLab. Optional fields: `factoryRoot`, `repo`, `baseBranch`, `autoMergeLowRisk` (default `false`), `models`, `sandbox` (shared sandbox name for host-orchestrated `sbx exec` builds — requires a `--direct` bind-mounted sandbox), `environment` (optional T3 linked environment ID), and `implementerRuntimeMode` (defaults to `"full-access"` only when running inside a sandbox or targeting a linked `environment`, and `"auto-accept-edits"` on bare host). Per-role models also accept environment variables such as `GUNGNIR_MODEL_IMPLEMENTER` and `GUNGNIR_PROVIDER_REVIEWER_SECURITY` (using T3 provider instance IDs such as `claudeAgent` or `codex`; `GUNGNIR_PROVIDER` defaults to `claudeAgent`).
+
+The workflow creates an isolated git worktree per issue (attached to the registered T3 project via `existing_worktree` and tracked in `T3.store` for restart-safe cleanup), reuses one implementer thread across fixes (hard caps: **3 build failures**, **10 review passes**), runs a secret-stripped deterministic build from the trusted `SKILL.md`, runs four fresh reviewers and a risk assessor against detached-HEAD worktrees with mutation checks, posts a verification summary to the PR/MR, and re-verifies head SHA, issue edits, CI status, and approval labels right before a SHA-pinned merge. If strict branch protection still requires a forge-side human approval, T3 returns `{ outcome: "awaiting-forge-approval" }` cleanly.
 
 ## Quickstart: Open Factory Spec (v0.2.0)
 
@@ -174,6 +212,7 @@ Retry limits (**3 build failures**, **10 review passes**) are enforced determini
 python3 -m pip install pyyaml jsonschema referencing
 python3 scripts/validate-factory.py . --schemas schemas/open-factory-spec
 bash scripts/test-guardrails.sh
+bash scripts/test-sandbox.sh
 node scripts/check-typescript.mjs
 node --test scripts/test-runtime.mjs
 ```

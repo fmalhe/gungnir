@@ -46,6 +46,7 @@ for (const file of files) {
 const helpers = [
   "forges/index.ts",
   "runtimes/t3/lib/prompts.ts",
+  "runtimes/t3/lib/sandbox.ts",
   "runtimes/t3/lib/config.ts",
   "runtimes/t3/lib/git.ts",
   "runtimes/t3/lib/build.ts",

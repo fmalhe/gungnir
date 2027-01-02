@@ -34,6 +34,13 @@ const RoleModelSchema = Schema.Struct({
   model: Schema.optional(Schema.String),
 });
 
+const RuntimeModeSchema = Schema.Literals([
+  "full-access",
+  "auto",
+  "auto-accept-edits",
+  "approval-required",
+]);
+
 const Payload = Schema.Struct({
   issue: Schema.Number,
   repoPath: Schema.optional(Schema.String),
@@ -43,6 +50,9 @@ const Payload = Schema.Struct({
   baseBranch: Schema.optional(Schema.String),
   autoMergeLowRisk: Schema.optional(Schema.Boolean),
   models: Schema.optional(Schema.Record(Schema.String, RoleModelSchema)),
+  sandbox: Schema.optional(Schema.String),
+  environment: Schema.optional(Schema.String),
+  implementerRuntimeMode: Schema.optional(RuntimeModeSchema),
 });
 
 const ConfigSchema = Schema.Struct({
@@ -55,6 +65,10 @@ const ConfigSchema = Schema.Struct({
   defaultProvider: Schema.String,
   defaultModel: Schema.String,
   modelsJson: Schema.String,
+  sandboxMode: Schema.optional(Schema.Literals(["in-sandbox", "sbx-exec", "host"])),
+  sandboxName: Schema.optional(Schema.String),
+  environment: Schema.optional(Schema.String),
+  implementerRuntimeMode: Schema.optional(RuntimeModeSchema),
 });
 
 const PromptSchema = Schema.Struct({
@@ -166,6 +180,10 @@ function modelOption(config: FactoryConfig, role: string) {
   return model ? { model } : {};
 }
 
+function environmentOption(config: FactoryConfig) {
+  return config.environment ? { environment: config.environment } : {};
+}
+
 function reviewFacts(input: {
   issueTitle: string;
   issueBody: string;
@@ -233,6 +251,10 @@ workflow(
           defaultProvider: resolved.defaultProvider,
           defaultModel: resolved.defaultModel,
           modelsJson: JSON.stringify(resolved.models),
+          sandboxMode: resolved.sandboxMode,
+          sandboxName: resolved.sandboxName,
+          environment: resolved.environment,
+          implementerRuntimeMode: resolved.implementerRuntimeMode,
         };
       }),
     );
@@ -246,6 +268,10 @@ workflow(
       defaultProvider: stored.defaultProvider,
       defaultModel: stored.defaultModel,
       models: JSON.parse(stored.modelsJson) as FactoryConfig["models"],
+      sandboxMode: stored.sandboxMode ?? "host",
+      sandboxName: stored.sandboxName ?? "",
+      environment: stored.environment ?? "",
+      implementerRuntimeMode: stored.implementerRuntimeMode ?? "auto-accept-edits",
     };
 
     const prompts = (yield* step(
@@ -335,9 +361,10 @@ workflow(
             brief,
             returns: ImplementSchema,
             timeout: "2 hours",
-            runtimeMode: "auto-accept-edits",
+            runtimeMode: config.implementerRuntimeMode,
             title: `implement #${payload.issue}`,
             ...modelOption(config, "implementer"),
+            ...environmentOption(config),
           });
       implementerThread = implemented.thread;
       lastSummary = implemented.value.summary;
@@ -388,7 +415,14 @@ workflow(
       lastBuild = yield* step(
         `build-${attempt}`,
         { returns: BuildSchema },
-        Effect.sync(() => runRepoBuild(config.factoryRoot, worktree.path, worktree.baseRef)),
+        Effect.sync(() =>
+          runRepoBuild(
+            config.factoryRoot,
+            worktree.path,
+            worktree.baseRef,
+            config.sandboxMode === "sbx-exec" ? { sandboxName: config.sandboxName } : undefined,
+          ),
+        ),
       );
 
       if (!lastBuild.passed) {
@@ -476,6 +510,7 @@ workflow(
           runtimeMode: "auto",
           title: `${role} #${payload.issue} r${reviewPass}`,
           ...modelOption(config, role),
+          ...environmentOption(config),
         });
 
         const mutationCheck = yield* step(
@@ -616,6 +651,7 @@ workflow(
       runtimeMode: "auto",
       title: `risk #${payload.issue}`,
       ...modelOption(config, "risk-assessor"),
+      ...environmentOption(config),
     });
 
     const riskClean = yield* step(

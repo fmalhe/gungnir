@@ -3,6 +3,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { run } from "../../../forges/exec.ts";
 import { splitFrontmatter } from "./prompts.ts";
+import { runInSandbox } from "./sandbox.ts";
 
 export interface BuildResult {
   command: string;
@@ -91,18 +92,52 @@ export function selectBuildScript(
   );
 }
 
+export interface RepoBuildOptions {
+  sandboxName?: string;
+  sbxBin?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Strip sensitive credentials (matching sanitizedBuildEnv) inside a sandbox
+ * bash invocation before running the trusted build script.
+ */
+export function sanitizedInSandboxScript(script: string): string {
+  const exactUnsets = [...SENSITIVE_EXACT_ENV].join(" ");
+  return [
+    `unset ${exactUnsets} 2>/dev/null || true`,
+    'for _gungnir_var in $(compgen -e); do case "$_gungnir_var" in AWS_*|GOOGLE_*) unset "$_gungnir_var" ;; esac; done',
+    "unset _gungnir_var",
+    script,
+  ].join("\n");
+}
+
 export function runRepoBuild(
   factoryRoot: string,
   worktree: string,
   baseRef?: string,
+  options: RepoBuildOptions = {},
 ): BuildResult {
+  const env = options.env ?? process.env;
   const skillText = readTrustedSkill(factoryRoot, baseRef);
-  const script = selectBuildScript(skillText, worktree);
-  const result = run("bash", ["-euo", "pipefail", "-c", script], {
-    cwd: worktree,
-    env: sanitizedBuildEnv(),
-    allowFail: true,
-  });
+  const script = selectBuildScript(skillText, worktree, env);
+  const result = options.sandboxName
+    ? runInSandbox(
+        options.sandboxName,
+        "bash",
+        ["-euo", "pipefail", "-c", sanitizedInSandboxScript(script)],
+        {
+          cwd: worktree,
+          allowFail: true,
+          sbxBin: options.sbxBin,
+          hostEnv: env,
+        },
+      )
+    : run("bash", ["-euo", "pipefail", "-c", script], {
+        cwd: worktree,
+        env: sanitizedBuildEnv(env),
+        allowFail: true,
+      });
   const display = script
     .split("\n")
     .map((line) => line.trim())
