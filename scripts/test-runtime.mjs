@@ -14,7 +14,14 @@ import { redactSensitive, run } from "../forges/exec.ts";
 import { detectForgeFromRemote, parseRemote } from "../forges/index.ts";
 import { evaluateGitHubCiStatus } from "../forges/github.ts";
 import { evaluateGitLabCiStatus, gitlabAuthHeader, normalizeGitLabHost } from "../forges/gitlab.ts";
-import { resolveConfig, agentModel } from "../runtimes/t3/lib/config.ts";
+import { resolveConfig, resolveFactoryRoot, agentModel } from "../runtimes/t3/lib/config.ts";
+import {
+  buildSbxExecArgs,
+  isInsideSandbox,
+  parseRuntimeMode,
+  resolveSandboxExecution,
+  validateSandboxName,
+} from "../runtimes/t3/lib/sandbox.ts";
 import {
   changedFiles,
   diffStats,
@@ -23,7 +30,7 @@ import {
   parseDiffNumstat,
   removeWorktree,
 } from "../runtimes/t3/lib/git.ts";
-import { sanitizedBuildEnv, selectBuildScript, touchesProtectedPaths } from "../runtimes/t3/lib/build.ts";
+import { runRepoBuild, sanitizedBuildEnv, selectBuildScript, touchesProtectedPaths } from "../runtimes/t3/lib/build.ts";
 import { splitFrontmatter } from "../runtimes/t3/lib/prompts.ts";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -291,12 +298,179 @@ test("resolveConfig defaults provider instanceId to T3 claudeAgent", () => {
   });
 });
 
-test("gungnir-factory.ts uses registered project + existing_worktree and durable T3.store", async () => {
+test("gungnir-factory.ts uses registered project + existing_worktree, durable T3.store, and v1-compatible ConfigSchema", async () => {
   const { readFileSync } = await import("node:fs");
   const source = readFileSync(join(REPO_ROOT, "runtimes", "t3", "gungnir-factory.ts"), "utf8");
   assert.doesNotMatch(source, /project:\s*(worktree\.path|reviewWorktree|riskWorktree)\b/);
   assert.match(source, /type:\s*"existing_worktree"/);
   assert.match(source, /store\.entry\(/);
   assert.doesNotMatch(source, /ownedWorktrees\s*=\s*new Set/);
+  assert.match(source, /runtimeMode:\s*config\.implementerRuntimeMode/);
+  assert.match(source, /\.\.\.environmentOption\(config\)/);
+  assert.match(source, /config\.sandboxMode\s*===\s*"sbx-exec"/);
+  // Ensure new v1 ConfigSchema fields are optional with backwards-compatible replay defaults
+  assert.match(source, /sandboxMode:\s*Schema\.optional\(/);
+  assert.match(source, /sandboxName:\s*Schema\.optional\(/);
+  assert.match(source, /environment:\s*Schema\.optional\(/);
+  assert.match(source, /implementerRuntimeMode:\s*Schema\.optional\(/);
+  assert.match(source, /stored\.sandboxMode\s*\?\?\s*"host"/);
+  assert.match(source, /stored\.implementerRuntimeMode\s*\?\?\s*"auto-accept-edits"/);
 });
+
+test("sandbox detection, naming validation, and sbx exec args work cleanly", () => {
+  assert.equal(isInsideSandbox({ GUNGNIR_SANDBOX: "1" }, () => false), true);
+  assert.equal(isInsideSandbox({ GUNGNIR_SANDBOX: "0" }, () => true), false);
+  assert.equal(isInsideSandbox({ SBX_SANDBOX_ID: "sbx-123" }, () => false), true);
+  assert.equal(isInsideSandbox({}, (p) => p === "/etc/sandbox-persistent.sh"), true);
+  assert.equal(isInsideSandbox({}, () => false), false);
+
+  assert.equal(validateSandboxName("gungnir-factory"), "gungnir-factory");
+  assert.throws(() => validateSandboxName("../bad"), /Invalid sandbox name/);
+  assert.throws(() => validateSandboxName("bad_name"), /Invalid sandbox name/);
+  assert.throws(() => validateSandboxName("default"), /Invalid sandbox name/);
+  assert.throws(() => validateSandboxName(""), /Invalid sandbox name/);
+
+  assert.deepEqual(
+    buildSbxExecArgs("gungnir-factory", "bash", ["-euo", "pipefail", "-c", "npm test"], {
+      cwd: "/workspace/app",
+      env: { CI: "true" },
+    }),
+    [
+      "exec",
+      "--workdir",
+      "/workspace/app",
+      "-e",
+      "CI=true",
+      "gungnir-factory",
+      "--",
+      "bash",
+      "-euo",
+      "pipefail",
+      "-c",
+      "npm test",
+    ],
+  );
+
+  assert.deepEqual(resolveSandboxExecution({}, { GUNGNIR_SANDBOX: "1", GUNGNIR_SANDBOX_NAME: "gungnir-factory" }, () => false), {
+    mode: "in-sandbox",
+    sandboxName: "gungnir-factory",
+    environment: "",
+    insideSandbox: true,
+  });
+  assert.deepEqual(resolveSandboxExecution({ sandbox: "shared-box", environment: "env-123" }, { GUNGNIR_SANDBOX: "0" }, () => false), {
+    mode: "sbx-exec",
+    sandboxName: "shared-box",
+    environment: "env-123",
+    insideSandbox: false,
+  });
+  assert.throws(() => parseRuntimeMode("invalid-mode"), /Invalid implementerRuntimeMode/);
+});
+
+test("resolveConfig resolves factoryRoot fallback and never escalates bare-host implementer to full-access", () => {
+  const nonFactoryRepo = mkdtempSync(join(tmpdir(), "gungnir-other-repo-"));
+  try {
+    // Non-Gungnir repo falls back to the loaded Gungnir tree (e.g. /opt/gungnir inside a sandbox)
+    assert.equal(resolveFactoryRoot(undefined, nonFactoryRepo, {}), REPO_ROOT);
+    assert.equal(resolveFactoryRoot(undefined, REPO_ROOT, {}), REPO_ROOT);
+    assert.equal(resolveFactoryRoot("/custom/factory", nonFactoryRepo, {}), "/custom/factory");
+
+    const inSandbox = resolveConfig(
+      { issue: 1, repoPath: nonFactoryRepo, forge: "github", repo: "org/app" },
+      { GUNGNIR_SANDBOX: "1", GUNGNIR_SANDBOX_NAME: "gungnir-factory" },
+      () => false,
+    );
+    assert.equal(inSandbox.sandboxMode, "in-sandbox");
+    assert.equal(inSandbox.sandboxName, "gungnir-factory");
+    assert.equal(inSandbox.implementerRuntimeMode, "full-access");
+
+    const onHost = resolveConfig(
+      { issue: 1, repoPath: nonFactoryRepo, forge: "github", repo: "org/app" },
+      { GUNGNIR_SANDBOX: "0" },
+      () => false,
+    );
+    assert.equal(onHost.sandboxMode, "host");
+    assert.equal(onHost.implementerRuntimeMode, "auto-accept-edits");
+
+    // Critical security regression: bare-host sbx-exec without a linked environment MUST stay auto-accept-edits
+    const hostSbxExecOnly = resolveConfig(
+      { issue: 1, repoPath: nonFactoryRepo, forge: "github", repo: "org/app", sandbox: "shared-box" },
+      { GUNGNIR_SANDBOX: "0" },
+      () => false,
+    );
+    assert.equal(hostSbxExecOnly.sandboxMode, "sbx-exec");
+    assert.equal(hostSbxExecOnly.implementerRuntimeMode, "auto-accept-edits");
+
+    // With a linked remote environment, full-access default is permitted
+    const linkedEnv = resolveConfig(
+      {
+        issue: 1,
+        repoPath: nonFactoryRepo,
+        forge: "github",
+        repo: "org/app",
+        sandbox: "shared-box",
+        environment: "env-remote-1",
+      },
+      { GUNGNIR_SANDBOX: "0" },
+      () => false,
+    );
+    assert.equal(linkedEnv.implementerRuntimeMode, "full-access");
+
+    const explicitOverride = resolveConfig(
+      {
+        issue: 1,
+        repoPath: nonFactoryRepo,
+        forge: "github",
+        repo: "org/app",
+        implementerRuntimeMode: "approval-required",
+      },
+      { GUNGNIR_SANDBOX: "1" },
+      () => false,
+    );
+    assert.equal(explicitOverride.implementerRuntimeMode, "approval-required");
+  } finally {
+    rmSync(nonFactoryRepo, { recursive: true, force: true });
+  }
+});
+
+test("runRepoBuild delegates to shared sandbox via sbx exec and strips sensitive sandbox env vars", async () => {
+  const { chmodSync } = await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "gungnir-sbx-build-"));
+  try {
+    // Fake sbx executes the passed bash command with injected sensitive env vars to prove they are unset!
+    const fakeSbx = join(dir, "sbx");
+    writeFileSync(
+      fakeSbx,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "while [ \"$#\" -gt 0 ]; do",
+        "  if [ \"$1\" = \"--\" ]; then shift; break; fi",
+        "  shift",
+        "done",
+        "GH_TOKEN=ghp_sandbox_secret AWS_SECRET_ACCESS_KEY=aws_secret GOOGLE_API_KEY=gcp_secret \"$@\"",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    chmodSync(fakeSbx, 0o755);
+
+    const res = runRepoBuild(REPO_ROOT, dir, undefined, {
+      sandboxName: "gungnir-factory",
+      sbxBin: fakeSbx,
+      env: {
+        GUNGNIR_BUILD_CMD: 'printf "GH=%s AWS=%s GCP=%s\\n" "${GH_TOKEN:-}" "${AWS_SECRET_ACCESS_KEY:-}" "${GOOGLE_API_KEY:-}"',
+      },
+    });
+    assert.equal(res.passed, true);
+    assert.match(res.output, /GH= AWS= GCP=/);
+    assert.doesNotMatch(res.output, /ghp_sandbox_secret|aws_secret|gcp_secret/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("touchesProtectedPaths protects sandbox/ scripts", () => {
+  assert.equal(touchesProtectedPaths(["sandbox/t3-sandbox.sh"], REPO_ROOT), true);
+  assert.equal(touchesProtectedPaths(["runtimes/t3/sandbox/factory-sandbox.sh"], REPO_ROOT), true);
+});
+
 

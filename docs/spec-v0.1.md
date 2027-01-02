@@ -28,9 +28,9 @@ Gungnir is a pragmatic software factory. Humans plan the work. The factory takes
 | Triage & Spec + `spec_approval` gate | Implemented (`foreman`) | **Deferred to v0.2** (human invoking T3 acts as triage/spec gate) |
 | Implement + build + 4 reviews + risk | Implemented (`foreman` drives reviews/risk; `implementer` owns `implement-build`) | Implemented (persistent `implementer`, detached-HEAD review/risk worktrees) |
 | Low-risk auto-merge default | **OFF** (unconditional `human_approval`; workers never merge in v0.1) | **OFF** (opt-in via `autoMergeLowRisk: true` + `--mode low-risk-automerge`) |
-| Execution isolation | Ephemeral OFS runner (`runners/linux-standard.yaml`) | **Host execution in v0.1** (secret-stripped build env + detached review worktrees; OCI container sandboxing deferred to v0.2) |
+| Execution isolation | Ephemeral OFS runner (`runners/linux-standard.yaml`) | **Shared Docker Sandbox (`sbx` + `t3code` mixin)** with `:ro` `/opt/gungnir` factory mount and `--clone` repo isolation; bare-host mode remains available for trusted workstations |
 
-> **T3 v0.1 Security Boundary:** Because T3 v0.1 executes `runRepoBuild` and agent threads directly on the host without OCI container/network sandboxing, run T3 v0.1 only on trusted developer workstations or dedicated runners and **never** on untrusted external fork PRs.
+> **Security Boundary:** For local T3 execution, prefer the shared Docker Sandbox (`runtimes/t3/sandbox/factory-sandbox.sh`, layered on standalone `sandbox/t3-sandbox.sh`) so agent threads and builds run inside an isolated microVM with host-proxied credentials and a read-only `/opt/gungnir` mount. Bare-host execution runs `runRepoBuild` and agent threads directly on the host — use it only on trusted workstations and **never** on untrusted external fork PRs.
 
 ## Pluggable forge layer
 
@@ -56,6 +56,6 @@ These rules live outside the LLM:
 
 - Unreviewed autonomous merges of medium-risk or high-risk work.
 - Autonomous OFS worker merges (deferred to a separate non-LLM forge app in v0.2).
-- Container/OCI sandboxing for T3 local execution (deferred to v0.2).
+- Per-stage ephemeral microVMs in T3 (v0.1 shares one Docker Sandbox across the factory with per-issue/per-reviewer git worktrees and a read-only `/opt/gungnir` mount).
 - A bespoke state database. The forge is the database.
 - Duplicate prompts or duplicate protected-path lists across runtimes.
